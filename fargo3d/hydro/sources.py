@@ -178,13 +178,21 @@ def substep1_x(
         # Copy initial velocity
         vx_temp.copy_(vx)
 
+        # Get ghost cell counts for proper indexing
+        nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+        nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+
+        # Extract active cell coordinates (excluding ghost cells)
+        ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
+
         # Add source terms based on coordinate system
         if grid.coordsys.name == "CYLINDRICAL":
-            # Create radius tensor (Y coordinate in cylindrical)
-            ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+            # Create radius tensor from active cells only
+            ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
 
             # Centrifugal: vy^2 / r
-            centrifugal = vy ** 2 / ymed
+            centrifugal = vy ** 2 / ymed_tensor
 
             # Coriolis: 2 * omega * vy
             coriolis = 2.0 * omega_frame * vy
@@ -193,14 +201,12 @@ def substep1_x(
             vx_temp += dt * (centrifugal + coriolis)
 
         elif grid.coordsys.name == "SPHERICAL":
-            # Create radius and theta tensors
-            ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-            zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-
-            sin_theta = torch.sin(zmed)
+            # Create radius and theta tensors from active cells only
+            ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+            zmed_tensor = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
 
             # Centrifugal term: (vy^2 + vz^2) / r
-            centrifugal = (vy ** 2 + vz ** 2) / ymed
+            centrifugal = (vy ** 2 + vz ** 2) / ymed_tensor
 
             # Update velocity
             vx_temp += dt * centrifugal
@@ -209,9 +215,12 @@ def substep1_x(
         vx_temp[:] = vx
 
         if grid.coordsys.name == "CYLINDRICAL":
-            ymed = grid.ymed
-            for j in range(len(ymed)):
-                r = ymed[j]
+            # Get active cell radii (accounting for ghost cell offset)
+            nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+            ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+            ny = grid.ny
+            for j in range(ny):
+                r = ymed_active[j]
                 for i in range(vx.shape[0]):
                     for k in range(vx.shape[2]):
                         centrifugal = vy[i, j, k] ** 2 / r
@@ -251,6 +260,8 @@ def substep1_y(
         vx = torch.tensor(vx, dtype=torch.float32)
     if not torch.is_tensor(vy):
         vy = torch.tensor(vy, dtype=torch.float32)
+    if not torch.is_tensor(vz):
+        vz = torch.tensor(vz, dtype=torch.float32)
     if not torch.is_tensor(vy_temp):
         vy_temp = torch.tensor(vy_temp, dtype=torch.float32)
     
@@ -258,32 +269,40 @@ def substep1_y(
     vy_temp.copy_(vy)
     
     # Add source terms based on coordinate system
+    # Get ghost cell counts for proper indexing
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+
+    # Extract active cell coordinates (excluding ghost cells)
+    ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+    zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
+
     if grid.coordsys.name == "CYLINDRICAL":
         # GPU vectorized implementation
         device = vy.device
         dtype = vy.dtype
-        
-        # Create radius tensor
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        
+
+        # Create radius tensor from active cells only
+        ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+
         # Centrifugal term: -vx^2 / r
-        centrifugal = -vx ** 2 / ymed
-        
+        centrifugal = -vx ** 2 / ymed_tensor
+
         # Update velocity
         vy_temp += dt * centrifugal
-    
+
     elif grid.coordsys.name == "SPHERICAL":
         # GPU vectorized implementation
         device = vy.device
         dtype = vy.dtype
-        
-        # Create radius and theta tensors
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-        
+
+        # Create radius and theta tensors from active cells only
+        ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+        zmed_tensor = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
+
         # Geometric terms: (vz^2 - vx^2) / r
-        term = (vz ** 2 - vx ** 2) / ymed
-        
+        term = (vz ** 2 - vx ** 2) / ymed_tensor
+
         # Update velocity
         vy_temp += dt * term
 
@@ -328,29 +347,37 @@ def substep1_z(
     vz_temp.copy_(vz)
     
     # Add source terms based on coordinate system
+    # Get ghost cell counts for proper indexing
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+
+    # Extract active cell coordinates (excluding ghost cells)
+    ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+    zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
+
     if grid.coordsys.name == "SPHERICAL":
         # GPU vectorized implementation
         device = vz.device
         dtype = vz.dtype
-        
-        # Create radius and theta tensors
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-        
+
+        # Create radius and theta tensors from active cells only
+        ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+        zmed_tensor = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
+
         # Compute cot(theta) = cos(theta) / sin(theta)
-        sin_theta = torch.sin(zmed)
-        cos_theta = torch.cos(zmed)
-        
+        sin_theta = torch.sin(zmed_tensor)
+        cos_theta = torch.cos(zmed_tensor)
+
         # Avoid division by zero
         cot_theta = torch.where(
             sin_theta > 1e-10,
             cos_theta / sin_theta,
             torch.zeros_like(sin_theta)
         )
-        
+
         # Geometric terms: -vx^2 * cot(theta) / r + vy * vz / r
-        term = -vx ** 2 * cot_theta / ymed + vy * vz / ymed
-        
+        term = -vx ** 2 * cot_theta / ymed_tensor + vy * vz / ymed_tensor
+
         # Update velocity
         vz_temp += dt * term
 
@@ -396,21 +423,30 @@ def substep2_a(fluid: 'Fluid', grid: 'Grid', dt: float):
         pressure = fluid.pressure
         if not torch.is_tensor(pressure):
             pressure = torch.tensor(pressure, dtype=torch.float32)
-        
+
         device = density.device
         dtype = density.dtype
-        
-        # Get cell sizes
-        dx = torch.tensor(grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
-        dy = torch.tensor(grid.dy, device=device, dtype=dtype).view(1, -1, 1)
-        dz = torch.tensor(grid.dz, device=device, dtype=dtype).view(1, 1, -1)
-        
+
+        # Get ghost cell counts
+        nghx = grid.nghx if hasattr(grid, 'nghx') else 0
+        nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+        nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+
+        # Get cell sizes for active cells only
+        dx_active = grid.dx[nghx:nghx + grid.nx] if len(grid.dx) > grid.nx else grid.dx
+        dy_active = grid.dy[nghy:nghy + grid.ny] if len(grid.dy) > grid.ny else grid.dy
+        dz_active = grid.dz[nghz:nghz + grid.nz] if len(grid.dz) > grid.nz else grid.dz
+
+        dx = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
+        dy = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
+        dz = torch.tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
+
         # Compute pressure gradients using central differences
         # dP/dx = (P[i+1] - P[i-1]) / (2*dx)
         dp_dx = (torch.roll(pressure, -1, dims=0) - torch.roll(pressure, 1, dims=0)) / (2.0 * dx)
         dp_dy = (torch.roll(pressure, -1, dims=1) - torch.roll(pressure, 1, dims=1)) / (2.0 * dy)
         dp_dz = (torch.roll(pressure, -1, dims=2) - torch.roll(pressure, 1, dims=2)) / (2.0 * dz)
-        
+
         # Apply pressure gradient force: dv/dt = -grad(P) / rho
         vx -= dt * dp_dx / (density + 1e-30)
         vy -= dt * dp_dy / (density + 1e-30)
@@ -504,12 +540,21 @@ def substep3(fluid: 'Fluid', grid: 'Grid', dt: float, gamma: float):
     
     device = density.device
     dtype = density.dtype
-    
-    # Get cell sizes
-    dx = torch.tensor(grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
-    dy = torch.tensor(grid.dy, device=device, dtype=dtype).view(1, -1, 1)
-    dz = torch.tensor(grid.dz, device=device, dtype=dtype).view(1, 1, -1)
-    
+
+    # Get ghost cell counts
+    nghx = grid.nghx if hasattr(grid, 'nghx') else 0
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+
+    # Get cell sizes for active cells only
+    dx_active = grid.dx[nghx:nghx + grid.nx] if len(grid.dx) > grid.nx else grid.dx
+    dy_active = grid.dy[nghy:nghy + grid.ny] if len(grid.dy) > grid.ny else grid.dy
+    dz_active = grid.dz[nghz:nghz + grid.nz] if len(grid.dz) > grid.nz else grid.dz
+
+    dx = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
+    dy = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
+    dz = torch.tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
+
     # Compute divergence of velocity: div(v) = dvx/dx + dvy/dy + dvz/dz
     # Using central differences
     dvx_dx = (torch.roll(vx, -1, dims=0) - torch.roll(vx, 1, dims=0)) / (2.0 * dx)

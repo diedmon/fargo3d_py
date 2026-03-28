@@ -112,14 +112,22 @@ def _transport_x_gpu(density, vx, vy, vz, energy, grid, dt):
     device = density.device
     dtype = density.dtype
 
-    dx = grid.dx
+    # Get cell sizes, excluding ghost cells
+    nghx = grid.nghx
+    nghy = grid.nghy
+    nghz = grid.nghz
+
+    dx = grid.dx[nghx:] if nghx > 0 else grid.dx
     dx_3d = torch.tensor(dx, device=device, dtype=dtype).view(-1, 1, 1)
-    if hasattr(grid, 'ymed'):
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype)
-        dx_3d = dx_3d * ymed.view(1, -1, 1)
+
+    if hasattr(grid, 'ymed') and grid.coordsys.name in ("CYLINDRICAL", "SPHERICAL"):
+        ymed = grid.ymed[nghy:] if nghy > 0 else grid.ymed
+        ymed_tensor = torch.tensor(ymed, device=device, dtype=dtype)
+        dx_3d = dx_3d * ymed_tensor.view(1, -1, 1)
         if grid.coordsys.name == "SPHERICAL":
-            zmed = torch.tensor(grid.zmed, device=device, dtype=dtype)
-            dx_3d = dx_3d * torch.sin(zmed.view(1, 1, -1))
+            zmed = grid.zmed[nghz:] if nghz > 0 else grid.zmed
+            zmed_tensor = torch.tensor(zmed, device=device, dtype=dtype)
+            dx_3d = dx_3d * torch.sin(zmed_tensor.view(1, 1, -1))
 
     _advect_vanleer_gpu(density, vx, dx_3d, dt, dim=0, periodic=True)
 
@@ -159,7 +167,10 @@ def _transport_y_gpu(density, vx, vy, vz, energy, grid, dt):
     device = density.device
     dtype = density.dtype
 
-    dy = grid.dy
+    # Get cell sizes, excluding ghost cells
+    nghy = grid.nghy
+
+    dy = grid.dy[nghy:] if nghy > 0 else grid.dy
     dy_3d = torch.tensor(dy, device=device, dtype=dtype).view(1, -1, 1)
 
     _advect_vanleer_gpu(density, vy, dy_3d, dt, dim=1, periodic=False)
@@ -199,7 +210,10 @@ def _transport_z_gpu(density, vx, vy, vz, energy, grid, dt):
     device = density.device
     dtype = density.dtype
 
-    dz = grid.dz
+    # Get cell sizes, excluding ghost cells
+    nghz = grid.nghz
+
+    dz = grid.dz[nghz:] if nghz > 0 else grid.dz
     dz_3d = torch.tensor(dz, device=device, dtype=dtype).view(1, 1, -1)
 
     _advect_vanleer_gpu(density, vz, dz_3d, dt, dim=2, periodic=False)
@@ -277,13 +291,13 @@ def _advect_vanleer_gpu(field, velocity, dxyz, dt, dim=0, periodic=True):
     else:
         field_left_interface = torch.zeros_like(field)
         if dim == 0:
-            field_left_interface[1:, :, :] = field[:-1, :, :] + 0.5 * torch.cat([theta[:1, :, :], theta[:-1, :, :]], dim=0)
+            field_left_interface[1:, :, :] = field[:-1, :, :] + 0.5 * theta[:-1, :, :]
             field_left_interface[0, :, :] = field[0, :, :]
         elif dim == 1:
-            field_left_interface[:, 1:, :] = field[:, :-1, :] + 0.5 * torch.cat([theta[:, :1, :], theta[:, :-1, :]], dim=1)
+            field_left_interface[:, 1:, :] = field[:, :-1, :] + 0.5 * theta[:, :-1, :]
             field_left_interface[:, 0, :] = field[:, 0, :]
         else:
-            field_left_interface[:, :, 1:] = field[:, :, :-1] + 0.5 * torch.cat([theta[:, :, :1], theta[:, :, :-1]], dim=2)
+            field_left_interface[:, :, 1:] = field[:, :, :-1] + 0.5 * theta[:, :, :-1]
             field_left_interface[:, :, 0] = field[:, :, 0]
 
     field_right_interface = field - 0.5 * theta

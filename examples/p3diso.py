@@ -75,7 +75,7 @@ Xmax                    3.141592653589793       # Azimuthal maximum (pi)
 ### Output control parameters
 
 Ntot                    10001                   # Total number of time steps
-Ninterm                 10                      # Time steps between outputs
+Ninterm                 1                       # Time steps between outputs
 DT                      0.314159265359          # Time step length (2PI = 1 orbit)
 OutputDir               outputs/p3diso
 
@@ -297,12 +297,15 @@ def init_p3diso_conditions(sim: Simulation):
     print("  P3DISO disk initialized successfully!")
 
 
-def p3diso_simulation():
+def p3diso_simulation(resume_from: str = None):
     """
     Run the p3diso simulation.
 
     This is a 3D locally isothermal disk simulation in spherical coordinates
     with a SuperEarth planet.
+
+    Args:
+        resume_from: Path to output directory to resume from (e.g., "outputs/p3diso/output0005")
     """
     print("=" * 60)
     print("FARGO3D Python - P3DISO Simulation")
@@ -326,28 +329,34 @@ def p3diso_simulation():
     create_p3diso_param_file(param_file)
     print(f"\nCreated parameter file: {param_file}")
 
-    # Create planet configuration
-    planet_config = "SuperEarth.cfg"
+    # Create planet configuration directory and file
+    os.makedirs("planets", exist_ok=True)
+    planet_config = "planets/SuperEarth.cfg"
     create_planet_config(planet_config)
     print(f"Created planet config: {planet_config}")
 
-    # Create simulation with GPU support
+    # Create simulation with GPU support and optional resume
     print("\nInitializing simulation...")
-    sim = Simulation(param_file=param_file, setup_name="p3diso", use_gpu=use_gpu)
+    sim = Simulation(param_file=param_file, setup_name="p3diso", use_gpu=use_gpu, resume_from=resume_from)
     
     # Configure for spherical coordinates
     sim.coordinate_system = CoordinateSystem.SPHERICAL
-    
-    # Initialize conditions
-    print("\nInitializing disk conditions...")
-    init_p3diso_conditions(sim)
-    
+
+    # Initialize conditions (skip if resuming from saved state)
+    if resume_from is None:
+        print("\nInitializing disk conditions...")
+        init_p3diso_conditions(sim)
+    else:
+        print(f"\nResuming from: {resume_from}")
+        print(f"  Starting at timestep: {sim.time_info.timestep}")
+        print(f"  Physical time: {sim.time_info.physical_time:.4f}")
+
     # Run simulation
     print("\nRunning simulation...")
     print(f"  Total steps: {sim.params.get('NTOT', 10001)}")
     print(f"  Output interval: {sim.params.get('NINTERM', 10)} steps")
     print(f"  Time step: {sim.params.get('DT', 0.314159265359)}")
-    
+
     sim.run()
     
     print("\n" + "=" * 60)
@@ -389,11 +398,14 @@ def p3diso_analysis():
         print("Analysis complete!")
 
 
-def p3diso_quick_test():
+def p3diso_quick_test(resume_from: str = None):
     """
     Run a quick test version of p3diso with reduced resolution.
 
     Useful for testing the setup without running a full simulation.
+
+    Args:
+        resume_from: Path to output directory to resume from (e.g., "outputs/p3diso_test/output0005")
     """
     print("=" * 60)
     print("FARGO3D Python - P3DISO Quick Test")
@@ -424,7 +436,7 @@ SigmaSlope              1.0
 FlaringIndex            0.5
 
 ### Planet parameters
-PlanetConfig            SuperEarth.cfg
+PlanetConfig            planets/SuperEarth.cfg
 ThicknessSmoothing      0.1
 
 ### Numerical method parameters
@@ -456,32 +468,39 @@ Field                   gasdens
     with open(param_file, 'w') as f:
         f.write(content)
 
-    # Create planet configuration
-    planet_config = "SuperEarth.cfg"
+    # Create planet configuration directory and file
+    os.makedirs("planets", exist_ok=True)
+    planet_config = "planets/SuperEarth.cfg"
     if not os.path.exists(planet_config):
         create_planet_config(planet_config)
 
     # Create and run simulation with GPU support
     print("\nInitializing quick test simulation...")
-    sim = Simulation(param_file=param_file, setup_name="p3diso_test", use_gpu=use_gpu)
+    sim = Simulation(param_file=param_file, setup_name="p3diso_test", use_gpu=use_gpu, resume_from=resume_from)
     sim.coordinate_system = CoordinateSystem.SPHERICAL
-    
-    print("\nInitializing disk...")
-    init_p3diso_conditions(sim)
-    
+
+    # Initialize conditions (skip if resuming from saved state)
+    if resume_from is None:
+        print("\nInitializing disk...")
+        init_p3diso_conditions(sim)
+    else:
+        print(f"\nResuming from: {resume_from}")
+        print(f"  Starting at timestep: {sim.time_info.timestep}")
+        print(f"  Physical time: {sim.time_info.physical_time:.4f}")
+
     print("\nRunning quick test...")
     sim.run()
-    
+
     print("\nQuick test complete!")
     print(f"Output: {sim.output_dir}")
 
 
 if __name__ == "__main__":
     import argparse
-    
+
     parser = argparse.ArgumentParser(description="P3DISO simulation example")
     parser.add_argument(
-        "--test", 
+        "--test",
         action="store_true",
         help="Run a quick test with reduced resolution"
     )
@@ -490,13 +509,19 @@ if __name__ == "__main__":
         action="store_true",
         help="Run analysis on existing output"
     )
-    
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Resume from output directory (e.g., outputs/p3diso/output0005)"
+    )
+
     args = parser.parse_args()
-    
+
     if args.analysis:
         p3diso_analysis()
     elif args.test:
-        p3diso_quick_test()
+        p3diso_quick_test(args.resume)
     else:
         # Run full simulation
-        p3diso_simulation()
+        p3diso_simulation(args.resume)
