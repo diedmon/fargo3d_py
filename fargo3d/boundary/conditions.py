@@ -33,6 +33,28 @@ class BoundaryType(Enum):
     DAMPING = "damping"
 
 
+def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float = 0.0):
+    """
+    Apply boundary conditions to a fluid.
+
+    Args:
+        fluid: Fluid object
+        grid: Grid object
+        params: Simulation parameters (dict or Parameters object with .get() method)
+        physical_time: Current simulation time
+    """
+    bc = BoundaryConditions(grid, params)
+
+    # Apply to all fields
+    bc.apply(fluid.density)
+    bc.apply(fluid.vx)
+    bc.apply(fluid.vy)
+    bc.apply(fluid.vz)
+
+    if fluid.energy is not None:
+        bc.apply(fluid.energy)
+
+
 class BoundaryConditions:
     """
     Class for managing boundary conditions.
@@ -103,9 +125,9 @@ class BoundaryConditions:
 def apply_periodic_x(field: np.ndarray, grid: 'Grid'):
     """
     Apply periodic boundary conditions in X direction.
-    
+
     Translated from boundary.c.
-    
+
     Args:
         field: 3D field array
         grid: Grid object
@@ -123,11 +145,11 @@ def apply_open_y(
 ):
     """
     Apply open (outflow) boundary conditions in Y direction.
-    
+
     Translated from boundary.c.
-    
+
     Open boundaries allow material to flow out of the domain.
-    
+
     Args:
         field: 3D field array
         grid: Grid object
@@ -135,21 +157,29 @@ def apply_open_y(
         nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
-    
-    if inner:
-        # Inner boundary (j = 0)
-        for j in range(nghost):
-            for i in range(nx):
-                for k in range(nz):
-                    # Copy from first active cell
-                    field[i, j, k] = field[i, nghost, k]
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # GPU implementation
+        if inner:
+            # Inner boundary: copy from first active cell
+            source = field[:, nghost, :].unsqueeze(1)  # Shape: (nx, 1, nz)
+            field[:, :nghost, :] = source.expand(nx, nghost, nz)
+        else:
+            # Outer boundary: copy from last active cell
+            source = field[:, ny - nghost - 1, :].unsqueeze(1)
+            field[:, ny - nghost:, :] = source.expand(nx, nghost, nz)
     else:
-        # Outer boundary (j = ny-1)
-        for j in range(ny - nghost, ny):
-            for i in range(nx):
-                for k in range(nz):
-                    # Copy from last active cell
-                    field[i, j, k] = field[i, ny - nghost - 1, k]
+        # CPU implementation
+        if inner:
+            for j in range(nghost):
+                for i in range(nx):
+                    for k in range(nz):
+                        field[i, j, k] = field[i, nghost, k]
+        else:
+            for j in range(ny - nghost, ny):
+                for i in range(nx):
+                    for k in range(nz):
+                        field[i, j, k] = field[i, ny - nghost - 1, k]
 
 
 def apply_reflecting_y(
@@ -160,11 +190,11 @@ def apply_reflecting_y(
 ):
     """
     Apply reflecting boundary conditions in Y direction.
-    
+
     Translated from closed_bc.c.
-    
+
     Reflecting boundaries bounce material back into the domain.
-    
+
     Args:
         field: 3D field array
         grid: Grid object
@@ -172,21 +202,31 @@ def apply_reflecting_y(
         nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
-    
-    if inner:
-        # Inner boundary
-        for j in range(nghost):
-            j_src = 2 * nghost - 1 - j  # Mirror index
-            for i in range(nx):
-                for k in range(nz):
-                    field[i, j, k] = field[i, j_src, k]
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # GPU implementation
+        if inner:
+            for j in range(nghost):
+                j_src = 2 * nghost - 1 - j
+                field[:, j, :] = field[:, j_src, :]
+        else:
+            for j in range(ny - nghost, ny):
+                j_src = 2 * (ny - nghost - 1) - j
+                field[:, j, :] = field[:, j_src, :]
     else:
-        # Outer boundary
-        for j in range(ny - nghost, ny):
-            j_src = 2 * (ny - nghost - 1) - j  # Mirror index
-            for i in range(nx):
-                for k in range(nz):
-                    field[i, j, k] = field[i, j_src, k]
+        # CPU implementation
+        if inner:
+            for j in range(nghost):
+                j_src = 2 * nghost - 1 - j
+                for i in range(nx):
+                    for k in range(nz):
+                        field[i, j, k] = field[i, j_src, k]
+        else:
+            for j in range(ny - nghost, ny):
+                j_src = 2 * (ny - nghost - 1) - j
+                for i in range(nx):
+                    for k in range(nz):
+                        field[i, j, k] = field[i, j_src, k]
 
 
 def apply_shearing_periodic(
@@ -198,12 +238,12 @@ def apply_shearing_periodic(
 ):
     """
     Apply shearing periodic boundary conditions.
-    
+
     Translated from ShearingPeriodicBC.c.
-    
+
     Shearing periodic boundaries are used for shearing box simulations.
     The X boundaries are periodic but with a shear offset.
-    
+
     Args:
         field: 3D field array
         grid: Grid object
@@ -212,21 +252,62 @@ def apply_shearing_periodic(
         y_boundary: Also apply Y boundary conditions
     """
     nx, ny, nz = field.shape
-    
+
     # Compute shear offset
     delta_y = shear * time
-    
+
     # Shift in Y index
     dy = grid.dy[0] if hasattr(grid, 'dy') else 1.0
     shift = int(delta_y / dy)
-    
+
     # Apply shearing periodic in X
-    # This requires interpolation for non-integer shifts
-    # Simplified version: just roll
-    if shift != 0:
-        for k in range(nz):
-            for j in range(ny):
-                field[:, j, k] = np.roll(field[:, j, k], shift)
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        if shift != 0:
+            field.copy_(torch.roll(field, shifts=shift, dims=0))
+    else:
+        if shift != 0:
+            for k in range(nz):
+                for j in range(ny):
+                    field[:, j, k] = np.roll(field[:, j, k], shift)
+
+
+def apply_open_boundary_gpu(field, nghost, nx, ny, nz, inner):
+    """
+    PyTorch vectorized open boundary conditions for GPU.
+
+    Uses torch.vstack for efficient boundary stacking.
+    """
+    if inner:
+        # Inner boundary: copy from first active cell (nghost)
+        boundary_slice = slice(0, nghost)
+        source = field[:, nghost, :].unsqueeze(1)  # Shape: (nx, 1, nz)
+        field[:, boundary_slice, :] = source.expand(nx, nghost, nz)
+    else:
+        # Outer boundary: copy from last active cell (ny - nghost - 1)
+        boundary_slice = slice(ny - nghost, ny)
+        source = field[:, ny - nghost - 1, :].unsqueeze(1)  # Shape: (nx, 1, nz)
+        field[:, boundary_slice, :] = source.expand(nx, nghost, nz)
+
+
+def apply_reflecting_boundary_gpu(field, nghost, nx, ny, nz, inner):
+    """
+    PyTorch vectorized reflecting boundary conditions for GPU.
+
+    Uses torch.vstack for efficient mirror indexing.
+    """
+    device = field.device
+    dtype = field.dtype
+
+    if inner:
+        # Inner boundary: mirror around nghost
+        for j in range(nghost):
+            j_src = 2 * nghost - 1 - j
+            field[:, j, :] = field[:, j_src, :]
+    else:
+        # Outer boundary: mirror around ny - nghost - 1
+        for j in range(ny - nghost, ny):
+            j_src = 2 * (ny - nghost - 1) - j
+            field[:, j, :] = field[:, j_src, :]
 
 
 @jit(nopython=True, parallel=True)
@@ -239,7 +320,7 @@ def apply_open_boundary_kernel(
     inner: bool,
 ):
     """
-    JIT-compiled kernel for open boundary conditions.
+    JIT-compiled kernel for open boundary conditions (CPU fallback).
     """
     if inner:
         for j in prange(nghost):
@@ -263,7 +344,7 @@ def apply_reflecting_boundary_kernel(
     inner: bool,
 ):
     """
-    JIT-compiled kernel for reflecting boundary conditions.
+    JIT-compiled kernel for reflecting boundary conditions (CPU fallback).
     """
     if inner:
         for j in prange(nghost):
@@ -290,11 +371,11 @@ def apply_damping_zone(
 ):
     """
     Apply damping zone (Stockholm boundary).
-    
+
     Translated from stockholm.c.
-    
+
     Damping zones gradually drive the solution toward a target state.
-    
+
     Args:
         field: 3D field array to damp
         target: Target field values
@@ -305,7 +386,7 @@ def apply_damping_zone(
         width: Width of damping zone as fraction of domain
     """
     nx, ny, nz = field.shape
-    
+
     # Compute damping zone extent
     if inner:
         y_min = grid.ymin[0]
@@ -313,25 +394,215 @@ def apply_damping_zone(
     else:
         y_max = grid.ymax[-1]
         y_min = y_max - width * (grid.ymax[-1] - grid.ymin[0])
-    
+
     # Apply damping
     for j in range(ny):
         y = grid.ymed[j]
-        
+
         if inner and y < y_max:
             # Compute damping coefficient
             frac = (y_max - y) / (y_max - y_min)
             kappa = damping_rate * frac * frac
-            
+
             # Apply damping
             for i in range(nx):
                 for k in range(nz):
                     field[i, j, k] += dt * kappa * (target[i, j, k] - field[i, j, k])
-        
+
         elif not inner and y > y_min:
             frac = (y - y_min) / (y_max - y_min)
             kappa = damping_rate * frac * frac
-            
+
             for i in range(nx):
                 for k in range(nz):
                     field[i, j, k] += dt * kappa * (target[i, j, k] - field[i, j, k])
+
+
+def apply_closed_boundary(
+    vy: np.ndarray,
+    vz: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+):
+    """
+    Apply closed (no-through-flow) boundary conditions.
+
+    Translated from closed_bc.c - CloseBoundaries.
+
+    Closed boundaries enforce zero normal velocity at the boundary,
+    preventing flow through the boundary.
+
+    Args:
+        vy: Y velocity field (modified in place)
+        vz: Z velocity field (modified in place)
+        grid: Grid object
+        params: Simulation parameters
+    """
+    nx, ny, nz = vy.shape
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 3
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 3
+
+    # Check which boundaries are closed
+    ymin_closed = params.get('YMINCLOSED', False)
+    ymax_closed = params.get('YMAXCLOSED', False)
+    zmin_closed = params.get('ZMINCLOSED', False)
+    zmax_closed = params.get('ZMAXCLOSED', False)
+
+    # Apply closed boundary at YMIN
+    if ymin_closed:
+        j = nghy  # First active Y cell
+        for i in range(nx):
+            for k in range(nz):
+                vy[i, j, k] = 0.0
+
+    # Apply closed boundary at YMAX
+    if ymax_closed:
+        j = ny - nghy - 1  # Last active Y cell
+        for i in range(nx):
+            for k in range(nz):
+                vy[i, j, k] = 0.0
+
+    # Apply closed boundary at ZMIN
+    if zmin_closed:
+        k = nghz  # First active Z cell
+        for i in range(nx):
+            for j in range(ny):
+                vz[i, j, k] = 0.0
+
+    # Apply closed boundary at ZMAX
+    if zmax_closed:
+        k = nz - nghz - 1  # Last active Z cell
+        for i in range(nx):
+            for j in range(ny):
+                vz[i, j, k] = 0.0
+
+
+def apply_dust_hole_boundary(
+    density: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    hole_radius: float = 0.0,
+):
+    """
+    Apply dust hole boundary conditions.
+
+    This creates a depleted region in the inner disk for dust,
+    mimicking the effect of a planet clearing a gap.
+
+    Args:
+        density: Dust density field (modified in place)
+        grid: Grid object
+        params: Simulation parameters
+        hole_radius: Radius of the dust hole
+    """
+    if hole_radius <= 0:
+        return
+
+    nx, ny, nz = density.shape
+    ymed = grid.ymed
+
+    for i in range(nx):
+        for j in range(ny):
+            r = ymed[j]
+            if r < hole_radius:
+                # Deplete dust inside the hole
+                depletion_factor = (r / hole_radius) ** 2  # Smooth transition
+                for k in range(nz):
+                    density[i, j, k] *= depletion_factor
+
+
+class ClosedBoundaryHandler:
+    """
+    Handler for closed boundary conditions.
+
+    Translated from closed_bc.c.
+    """
+
+    def __init__(self, grid: 'Grid', params: dict):
+        """
+        Initialize closed boundary handler.
+
+        Args:
+            grid: Grid object
+            params: Simulation parameters
+        """
+        self.grid = grid
+        self.params = params
+
+        # Get boundary flags
+        self.ymin_closed = params.get('YMINCLOSED', False)
+        self.ymax_closed = params.get('YMAXCLOSED', False)
+        self.zmin_closed = params.get('ZMINCLOSED', False)
+        self.zmax_closed = params.get('ZMAXCLOSED', False)
+
+    def apply(self, fluid):
+        """
+        Apply closed boundaries to a fluid.
+
+        Args:
+            fluid: Fluid object
+        """
+        apply_closed_boundary(
+            fluid.vy.data,
+            fluid.vz.data,
+            self.grid,
+            self.params
+        )
+
+
+def closed_boundary_gpu(vy, vz, nx, ny, nz, nghy, nghz, ymin_closed, ymax_closed, zmin_closed, zmax_closed):
+    """
+    PyTorch vectorized closed boundary conditions for GPU.
+
+    Uses torch.vstack for efficient boundary stacking.
+    Enforces zero normal velocity at closed boundaries.
+    """
+    # YMIN closed
+    if ymin_closed:
+        vy[:, nghy, :] = 0.0
+
+    # YMAX closed
+    if ymax_closed:
+        vy[:, ny - nghy - 1, :] = 0.0
+
+    # ZMIN closed
+    if zmin_closed:
+        vz[:, :, nghz] = 0.0
+
+    # ZMAX closed
+    if zmax_closed:
+        vz[:, :, nz - nghz - 1] = 0.0
+
+
+@jit(nopython=True, parallel=True)
+def closed_boundary_kernel(vy, vz, nx, ny, nz, nghy, nghz, ymin_closed, ymax_closed, zmin_closed, zmax_closed):
+    """
+    JIT-compiled kernel for closed boundary conditions (CPU fallback).
+    """
+    # YMIN closed
+    if ymin_closed:
+        j = nghy
+        for i in prange(nx):
+            for k in prange(nz):
+                vy[i, j, k] = 0.0
+
+    # YMAX closed
+    if ymax_closed:
+        j = ny - nghy - 1
+        for i in prange(nx):
+            for k in prange(nz):
+                vy[i, j, k] = 0.0
+
+    # ZMIN closed
+    if zmin_closed:
+        k = nghz
+        for i in prange(nx):
+            for j in prange(ny):
+                vz[i, j, k] = 0.0
+
+    # ZMAX closed
+    if zmax_closed:
+        k = nz - nghz - 1
+        for i in prange(nx):
+            for j in prange(ny):
+                vz[i, j, k] = 0.0

@@ -19,6 +19,55 @@ from .field import Field, Field2D, allocate_fields
 from .fluid import Fluid, create_fluids, GAS, DUST
 from .parameters import Parameters
 
+# Import physics modules
+from ..hydro.cfl import compute_cfl
+from ..hydro.pressure import compute_pressure_iso, compute_pressure_adi
+from ..hydro.sources import Sources
+from ..hydro.transport import Transport
+from ..fargo.algorithm import fargo_step
+from ..boundary.ghosts import fill_ghost_cells
+from ..boundary.conditions import apply_boundary_conditions
+
+# Optional imports for advanced features
+try:
+    from ..viscosity import ViscosityTensor, apply_viscosity
+    HAS_VISCOSITY = True
+except ImportError:
+    HAS_VISCOSITY = False
+
+try:
+    from ..floor import apply_floor, FloorHandler
+    HAS_FLOOR = True
+except ImportError:
+    HAS_FLOOR = False
+
+try:
+    from ..stockholm import StockholmDamping
+    HAS_STOCKHOLM = True
+except ImportError:
+    HAS_STOCKHOLM = False
+
+try:
+    from ..mhd.solver import MHDSolver
+    from ..mhd.nonideal import NonIdealMHD
+    HAS_MHD = True
+except ImportError:
+    HAS_MHD = False
+
+try:
+    from ..planets.system import PlanetarySystem
+    from ..planets.potential import compute_total_potential
+    from ..planets.forces import apply_gravitational_force
+    HAS_PLANETS = True
+except ImportError:
+    HAS_PLANETS = False
+
+try:
+    from ..dust.diffusion import DustDiffusion
+    HAS_DUST = True
+except ImportError:
+    HAS_DUST = False
+
 
 @dataclass
 class TimeInfo:
@@ -324,137 +373,48 @@ class Simulation:
     def sources(self, dt: float):
         """
         Compute source terms.
-        
+
         Translated from algogas.c - Sources function.
-        
+
         Args:
             dt: Time step
         """
+        # Create Sources handler if not exists
+        if not hasattr(self, '_sources_handler'):
+            self._sources_handler = Sources(self.grid, self.params)
+
         for fluid in self.fluids:
-            # Compute pressure (for adiabatic)
-            if self.params.get("ADIABATIC", False) and fluid.energy is not None:
-                self.compute_pressure(fluid)
-            
-            # Compute gravitational potential (if planets)
-            if self.planetary_system is not None:
-                self.compute_potential(fluid, dt)
-            
-            # Substep 1: momentum source terms
-            self.substep1(fluid, dt)
-            
-            # Substep 2: velocity update
-            self.substep2(fluid, dt)
-            
-            # Substep 3: energy update (adiabatic)
-            if self.params.get("ADIABATIC", False) and fluid.energy is not None:
-                self.substep3(fluid, dt)
-    
+            # Call the Sources handler
+            self._sources_handler(fluid, dt)
+
     def transport(self, dt: float):
         """
         Compute transport (advection).
-        
+
         Translated from algogas.c - Transport function.
-        
+
         Args:
             dt: Time step
         """
+        # Create Transport handler if not exists
+        if not hasattr(self, '_transport_handler'):
+            self._transport_handler = Transport(self.grid, self.params)
+
         for fluid in self.fluids:
             # FARGO algorithm (if enabled)
             if not self.params.get("STANDARD", False):
-                self.fargo_step(fluid, dt)
-            
-            # Van Leer advection
-            self.van_leer_advection(fluid, dt)
-    
-    def substep1(self, fluid: Fluid, dt: float):
-        """
-        Substep 1: Compute momentum source terms.
-        
-        Translated from substep1_x.c, substep1_y.c, substep1_z.c.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - actual implementation depends on coordinate system
-        pass
-    
-    def substep2(self, fluid: Fluid, dt: float):
-        """
-        Substep 2: Update velocities.
-        
-        Translated from substep2_a.c, substep2_b.c.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - actual implementation depends on coordinate system
-        pass
-    
-    def substep3(self, fluid: Fluid, dt: float):
-        """
-        Substep 3: Update energy.
-        
-        Translated from substep3.c.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - actual implementation depends on coordinate system
-        pass
-    
-    def fargo_step(self, fluid: Fluid, dt: float):
-        """
-        FARGO algorithm step.
-        
-        Translated from advect_shift.c, compute_vmed.c.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - will be implemented in fargo module
-        pass
-    
-    def van_leer_advection(self, fluid: Fluid, dt: float):
-        """
-        Van Leer advection scheme.
-        
-        Translated from vanleer_x_a.c, vanleer_x_b.c, etc.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - will be implemented in advection module
-        pass
-    
-    def compute_pressure(self, fluid: Fluid):
-        """
-        Compute pressure field.
-        
-        Translated from CompPresAd.c, CompPresIso.c.
-        
-        Args:
-            fluid: Fluid object
-        """
-        # Placeholder - will be implemented in hydro module
-        pass
-    
-    def compute_potential(self, fluid: Fluid, dt: float):
-        """
-        Compute gravitational potential.
-        
-        Translated from potential.c.
-        
-        Args:
-            fluid: Fluid object
-            dt: Time step
-        """
-        # Placeholder - will be implemented in planets module
-        pass
+                fargo_step(fluid, self.grid, dt, self.omega_frame)
+
+            # Transport step
+            self._transport_handler(fluid, dt)
+
+        # Fill ghost cells
+        for fluid in self.fluids:
+            fill_ghost_cells(fluid, self.grid)
+
+        # Apply boundary conditions after transport
+        for fluid in self.fluids:
+            apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
     
     def write_outputs(self, output_number: int):
         """

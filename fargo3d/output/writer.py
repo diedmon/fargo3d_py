@@ -346,7 +346,7 @@ def write_diagnostics(
 ):
     """
     Write diagnostic information.
-    
+
     Args:
         filepath: Output file path
         fluids: List of Fluid objects
@@ -356,7 +356,7 @@ def write_diagnostics(
     """
     mode = 'a' if append else 'w'
     file_exists = os.path.exists(filepath)
-    
+
     with open(filepath, mode) as f:
         # Write header if new file
         if not file_exists or not append:
@@ -364,7 +364,7 @@ def write_diagnostics(
             for i, fluid in enumerate(fluids):
                 f.write(f" Mass_{fluid.name} MaxRho_{fluid.name}")
             f.write("\n")
-        
+
         # Write data
         f.write(f"{physical_time:.6e}")
         for fluid in fluids:
@@ -372,3 +372,294 @@ def write_diagnostics(
             max_rho = np.max(fluid.density.data)
             f.write(f" {total_mass:.6e} {max_rho:.6e}")
         f.write("\n")
+
+
+def write_planet_file(
+    output_dir: str,
+    planet_index: int,
+    time_step: int,
+    x: float,
+    y: float,
+    z: float,
+    vx: float,
+    vy: float,
+    vz: float,
+    mass: float,
+    physical_time: float,
+    omega_frame: float,
+    big: bool = False,
+):
+    """
+    Write planet data to file.
+
+    Translated from output.c - WritePlanetFile.
+
+    Args:
+        output_dir: Output directory
+        planet_index: Planet index
+        time_step: Current time step
+        x, y, z: Planet position
+        vx, vy, vz: Planet velocity
+        mass: Planet mass
+        physical_time: Current simulation time
+        omega_frame: Frame rotation rate
+        big: Whether to write to bigplanet file
+    """
+    if big:
+        filename = os.path.join(output_dir, f"bigplanet{planet_index}.dat")
+    else:
+        filename = os.path.join(output_dir, f"planet{planet_index}.dat")
+
+    with open(filename, 'a') as f:
+        f.write(f"{time_step}\t{x:.18e}\t{y:.18e}\t{z:.18e}\t")
+        f.write(f"{vx:.18e}\t{vy:.18e}\t{vz:.18e}\t")
+        f.write(f"{mass:.18e}\t{physical_time:.18e}\t{omega_frame:.18e}\n")
+
+
+def write_torque_file(
+    output_dir: str,
+    planet_index: int,
+    time_step: int,
+    torque_inner: float,
+    torque_outer: float,
+    torque_ex_inner: float,
+    torque_ex_outer: float,
+    work_inner: float,
+    work_outer: float,
+    work_ex_inner: float,
+    work_ex_outer: float,
+    physical_time: float,
+):
+    """
+    Write torque and work data to file.
+
+    Translated from output.c - WriteTorqueAndWork.
+
+    Args:
+        output_dir: Output directory
+        planet_index: Planet index
+        time_step: Current time step
+        torque_inner: Inner disk torque
+        torque_outer: Outer disk torque
+        torque_ex_inner: Inner excluded torque
+        torque_ex_outer: Outer excluded torque
+        work_inner: Inner disk work
+        work_outer: Outer disk work
+        work_ex_inner: Inner excluded work
+        work_ex_outer: Outer excluded work
+        physical_time: Current simulation time
+    """
+    filename = os.path.join(output_dir, f"tqwk{planet_index}.dat")
+
+    with open(filename, 'a') as f:
+        f.write(f"{time_step}\t{torque_inner:.18e}\t{torque_outer:.18e}\t")
+        f.write(f"{torque_ex_inner:.18e}\t{torque_ex_outer:.18e}\t")
+        f.write(f"{work_inner:.18e}\t{work_outer:.18e}\t")
+        f.write(f"{work_ex_inner:.18e}\t{work_ex_outer:.18e}\t")
+        f.write(f"{physical_time:.18e}\n")
+
+
+def write_vtk_merged(
+    filepath: str,
+    fields: List['Field'],
+    field_names: List[str],
+    grid: 'Grid',
+):
+    """
+    Write multiple fields to a single merged VTK file.
+
+    Translated from output_vtk_merging.c.
+
+    Args:
+        filepath: Output file path
+        fields: List of Field objects
+        field_names: List of field names
+        grid: Grid object
+    """
+    if len(fields) == 0:
+        return
+
+    nx, ny, nz = fields[0].shape
+
+    with open(filepath, 'w') as f:
+        # VTK header
+        f.write("# vtk DataFile Version 3.0\n")
+        f.write("FARGO3D Python - Merged Output\n")
+        f.write("ASCII\n")
+        f.write("DATASET STRUCTURED_POINTS\n")
+
+        # Dimensions
+        f.write(f"DIMENSIONS {nx} {ny} {nz}\n")
+
+        # Origin
+        f.write("ORIGIN 0 0 0\n")
+
+        # Spacing
+        dx = grid.dx[0] if hasattr(grid, 'dx') else 1.0
+        dy = grid.dy[0] if hasattr(grid, 'dy') else 1.0
+        dz = grid.dz[0] if hasattr(grid, 'dz') else 1.0
+        f.write(f"SPACING {dx} {dy} {dz}\n")
+
+        # Point data
+        f.write(f"POINT_DATA {nx * ny * nz}\n")
+
+        # Write each field
+        for field, name in zip(fields, field_names):
+            data = field.numpy()
+
+            f.write(f"SCALARS {name} double 1\n")
+            f.write("LOOKUP_TABLE default\n")
+
+            for k in range(nz):
+                for j in range(ny):
+                    for i in range(nx):
+                        f.write(f"{data[i, j, k]:.10e}\n")
+
+
+def write_dimensions_file(
+    output_dir: str,
+    grid: 'Grid',
+    params: dict,
+):
+    """
+    Write dimensions file for the simulation.
+
+    Translated from output.c - WriteDim.
+
+    Args:
+        output_dir: Output directory
+        grid: Grid object
+        params: Simulation parameters
+    """
+    filename = os.path.join(output_dir, "dims.dat")
+
+    with open(filename, 'w') as f:
+        f.write(f"{grid.nx}\n")
+        f.write(f"{grid.ny}\n")
+        f.write(f"{grid.nz}\n")
+
+        # Write grid coordinates
+        for x in grid.xmed:
+            f.write(f"{x:.18e}\n")
+        for y in grid.ymed:
+            f.write(f"{y:.18e}\n")
+        for z in grid.zmed:
+            f.write(f"{z:.18e}\n")
+
+
+def write_variables_file(
+    output_dir: str,
+    params: dict,
+):
+    """
+    Write variables file listing all simulation parameters.
+
+    Translated from summary.c - ListVariables.
+
+    Args:
+        output_dir: Output directory
+        params: Simulation parameters
+    """
+    filename = os.path.join(output_dir, "variables.par")
+
+    with open(filename, 'w') as f:
+        f.write("# FARGO3D Python Simulation Parameters\n")
+        f.write(f"# Generated: {datetime.now().isoformat()}\n\n")
+
+        for key, value in params.items():
+            if isinstance(value, str):
+                f.write(f"{key}\t{value}\n")
+            elif isinstance(value, bool):
+                f.write(f"{key}\t{int(value)}\n")
+            elif isinstance(value, float):
+                f.write(f"{key}\t{value:.18e}\n")
+            else:
+                f.write(f"{key}\t{value}\n")
+
+
+def write_idl_file(
+    output_dir: str,
+    grid: 'Grid',
+    params: dict,
+):
+    """
+    Write IDL variable file for visualization.
+
+    Translated from summary.c - ListVariablesIDL.
+
+    Args:
+        output_dir: Output directory
+        grid: Grid object
+        params: Simulation parameters
+    """
+    filename = os.path.join(output_dir, "IDL.var")
+
+    with open(filename, 'w') as f:
+        f.write("; FARGO3D Python IDL Variables\n\n")
+
+        # Grid dimensions
+        f.write(f"nx = {grid.nx}\n")
+        f.write(f"ny = {grid.ny}\n")
+        f.write(f"nz = {grid.nz}\n\n")
+
+        # Coordinate arrays
+        f.write("; X coordinates\n")
+        f.write(f"xmed = [{' '.join(str(x) for x in grid.xmed)}]\n\n")
+
+        f.write("; Y coordinates\n")
+        f.write(f"ymed = [{' '.join(str(y) for y in grid.ymed)}]\n\n")
+
+        f.write("; Z coordinates\n")
+        f.write(f"zmed = [{' '.join(str(z) for z in grid.zmed)}]\n")
+
+
+def read_planet_file(
+    output_dir: str,
+    planet_index: int,
+    time_step: int,
+    column: int,
+) -> float:
+    """
+    Read a value from planet file for restart.
+
+    Translated from output.c - GetfromPlanetFile.
+
+    Args:
+        output_dir: Output directory
+        planet_index: Planet index
+        time_step: Time step to read
+        column: Column number (1-indexed)
+
+    Returns:
+        Value from the specified column
+    """
+    filename = os.path.join(output_dir, f"planet{planet_index}.dat")
+
+    with open(filename, 'r') as f:
+        for line in f:
+            parts = line.split()
+            if int(parts[0]) == time_step:
+                return float(parts[column - 1])
+
+    raise ValueError(f"Could not find time step {time_step} in planet file")
+
+
+def create_output_directory(
+    output_dir: str,
+    overwrite: bool = False,
+):
+    """
+    Create output directory, optionally removing existing one.
+
+    Args:
+        output_dir: Output directory path
+        overwrite: Whether to overwrite existing directory
+    """
+    if os.path.exists(output_dir):
+        if overwrite:
+            import shutil
+            shutil.rmtree(output_dir)
+        else:
+            raise FileExistsError(f"Output directory already exists: {output_dir}")
+
+    os.makedirs(output_dir, exist_ok=True)

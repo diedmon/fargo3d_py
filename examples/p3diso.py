@@ -112,7 +112,7 @@ SuperEarth      1.0             0.00001  0.0         NO              NO
 def init_p3diso_conditions(sim: Simulation):
     """
     Initialize the p3diso disk conditions.
-    
+
     This initialization follows the condinit.c from the original FARGO3D p3diso setup.
     It sets up a locally isothermal disk in spherical coordinates with:
     - Power-law surface density profile
@@ -123,106 +123,184 @@ def init_p3diso_conditions(sim: Simulation):
     grid = sim.grid
     fluid = sim.fluids[0]  # Gas fluid
     params = sim.params
-    
+    use_gpu = sim.use_gpu
+
+    # Check if using GPU
+    if use_gpu:
+        import torch
+        xp = torch
+        device = fluid.density.data.device
+    else:
+        xp = np
+        device = None
+
     # Get parameters from the parameter file
     aspect_ratio = params.get("ASPECTRATIO", 0.05)
     sigma0 = params.get("SIGMA0", 6.3661977237e-4)
     sigma_slope = params.get("SIGMASLOPE", 1.0)
     flaring_index = params.get("FLARINGINDEX", 0.5)
     omega_frame = params.get("OMEGAFRACTION", 1.0)
-    
+
     print(f"  Aspect ratio: {aspect_ratio}")
     print(f"  Sigma0: {sigma0}")
     print(f"  Sigma slope: {sigma_slope}")
     print(f"  Flaring index: {flaring_index}")
     print(f"  Omega frame: {omega_frame}")
-    
+    print(f"  Using GPU: {use_gpu}")
+
     # Get grid dimensions
     nx = grid.nx
     ny = grid.ny
     nz = grid.nz
-    
+
+    # Create coordinate arrays
+    if use_gpu:
+        ymed = torch.tensor(grid.ymed, device=device, dtype=torch.float64)
+        zmed = torch.tensor(grid.zmed, device=device, dtype=torch.float64)
+    else:
+        ymed = grid.ymed
+        zmed = grid.zmed
+
     # Pre-compute constants
     xi = sigma_slope + 1.0 + flaring_index
     beta = 1.0 - 2.0 * flaring_index
-    
-    # Initialize fields
-    for k in range(nz):
-        theta = grid.zmed[k]  # Colatitude
-        sin_theta = np.sin(theta)
-        cos_theta = np.cos(theta)
-        
-        for j in range(ny):
-            r = grid.ymed[j]  # Radius
-            r3 = r * r * r
-            omega_k = np.sqrt(G * MSTAR / r3)  # Keplerian angular velocity
-            
-            # Scale height at this radius (flared disk)
-            h = aspect_ratio * np.power(r / R0, flaring_index)
-            
-            # Vertical scale
-            h_vertical = h * r
-            
-            for i in range(nx):
-                # Azimuthal angle
-                phi = grid.xmed[i]
-                
-                # Set radial and vertical velocities to zero
-                fluid.vy.data[i, j, k] = 0.0
-                fluid.vz.data[i, j, k] = 0.0
-                
-                # Azimuthal velocity (Keplerian with corrections)
-                # v_phi = r * sin(theta) * omega_K
-                v_phi = r * sin_theta * omega_k
-                
-                # Pressure support correction
-                # v_phi *= sqrt(sin(theta)^(-2*flaring_index) - (beta+xi)*h^2)
-                pressure_corr = np.sqrt(
-                    np.power(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
-                )
-                v_phi *= pressure_corr
-                
-                # Subtract frame rotation
-                v_phi -= omega_frame * r * sin_theta
-                
-                fluid.vx.data[i, j, k] = v_phi
-                
-                # Density profile (flared disk with Gaussian vertical structure)
-                # For flaring index != 0:
-                if flaring_index != 0.0:
-                    rho = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
-                    rho *= np.power(r / R0, -xi)
-                    rho *= np.power(sin_theta, -xi - beta)
-                    
-                    # Vertical Gaussian factor
-                    exp_factor = (1.0 - np.power(sin_theta, -2.0 * flaring_index))
-                    exp_factor /= (2.0 * flaring_index * h * h)
-                    rho *= np.exp(exp_factor)
-                else:
-                    # Simplified case for flaring_index = 0
-                    rho = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
-                    rho *= np.power(r / R0, -xi)
-                    rho *= np.power(sin_theta, -beta - xi + 1.0 / (h * h))
-                
-                fluid.density.data[i, j, k] = rho
-                
-                # Isothermal equation of state
-                # Sound speed cs = h * sqrt(G*MSTAR/r)
-                # For isothermal simulations, energy field is not used
-                # The sound speed is computed directly from the aspect ratio
-                cs = h * np.sqrt(G * MSTAR / r)
-                
-                # Only set energy if it exists (for adiabatic simulations)
-                if fluid.energy is not None:
-                    fluid.energy.data[i, j, k] = cs * cs
-    
+
+    # Vectorized initialization
+    # Create meshgrids for vectorized operations
+    if use_gpu:
+        j_indices = torch.arange(ny, device=device, dtype=torch.long)
+        k_indices = torch.arange(nz, device=device, dtype=torch.long)
+        j_grid, k_grid = torch.meshgrid(j_indices, k_indices, indexing='ij')
+
+        r = ymed[j_grid]  # Radius at each (j, k)
+        theta = zmed[k_grid]  # Colatitude at each (j, k)
+        sin_theta = torch.sin(theta)
+
+        # Scale height at each radius (flared disk)
+        h = aspect_ratio * torch.pow(r / R0, flaring_index)
+
+        # Keplerian angular velocity
+        omega_k = torch.sqrt(G * MSTAR / (r * r * r))
+
+        # Azimuthal velocity (Keplerian with pressure support)
+        v_phi = r * sin_theta * omega_k
+
+        # Pressure support correction
+        pressure_term = torch.pow(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
+        pressure_term = torch.clamp(pressure_term, min=0)
+        v_phi = v_phi * torch.sqrt(pressure_term + 1e-30)
+
+        # Subtract frame rotation
+        v_phi = v_phi - omega_frame * r * sin_theta
+
+        # Density profile
+        if flaring_index != 0.0:
+            rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+            rho = rho_base * torch.pow(r / R0, -xi)
+            sin_theta_power = -xi - beta
+            rho = rho * torch.pow(torch.clamp(sin_theta, min=1e-10), sin_theta_power)
+
+            sin_theta_inv = torch.pow(torch.clamp(sin_theta, min=1e-10), -2.0 * flaring_index)
+            exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h * h + 1e-30)
+            exp_factor = torch.clamp(exp_factor, -700, 700)
+            rho = rho * torch.exp(exp_factor)
+        else:
+            rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+            rho = rho_base * torch.pow(r / R0, -xi)
+            rho = rho * torch.pow(torch.clamp(sin_theta, min=1e-10), -beta - xi + 1.0 / (h * h + 1e-30))
+
+        # Floor density
+        rho = torch.clamp(rho, min=1e-10)
+
+        # Sound speed
+        cs = h * torch.sqrt(G * MSTAR / r)
+
+        # Now expand to 3D and assign
+        for i in range(nx):
+            fluid.density.data[i, :, :] = rho
+            fluid.vx.data[i, :, :] = v_phi
+            fluid.vy.data[i, :, :] = 0.0
+            fluid.vz.data[i, :, :] = 0.0
+            if fluid.energy is not None:
+                fluid.energy.data[i, :, :] = cs * cs
+    else:
+        # CPU path with NumPy
+        for k in range(nz):
+            theta = zmed[k]  # Colatitude
+            sin_theta = np.sin(theta)
+
+            for j in range(ny):
+                r = ymed[j]  # Radius
+
+                # Skip invalid radii
+                if r <= 0:
+                    continue
+
+                r3 = r * r * r
+                omega_k = np.sqrt(G * MSTAR / r3)  # Keplerian angular velocity
+
+                # Scale height at this radius (flared disk)
+                h = aspect_ratio * np.power(r / R0, flaring_index)
+
+                # Ensure h is valid
+                if h <= 0 or np.isnan(h) or np.isinf(h):
+                    continue
+
+                for i in range(nx):
+                    # Set radial and vertical velocities to zero
+                    fluid.vy.data[i, j, k] = 0.0
+                    fluid.vz.data[i, j, k] = 0.0
+
+                    # Azimuthal velocity (Keplerian)
+                    v_phi = r * sin_theta * omega_k
+
+                    # Pressure support correction with safeguard
+                    pressure_term = np.power(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
+                    if pressure_term > 0:
+                        v_phi *= np.sqrt(pressure_term)
+
+                    # Subtract frame rotation
+                    v_phi -= omega_frame * r * sin_theta
+
+                    fluid.vx.data[i, j, k] = v_phi
+
+                    # Density profile
+                    if flaring_index != 0.0:
+                        rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+                        rho = rho_base * np.power(r / R0, -xi)
+                        sin_theta_power = -xi - beta
+                        if sin_theta > 0:
+                            rho *= np.power(sin_theta, sin_theta_power)
+                        sin_theta_inv = np.power(sin_theta, -2.0 * flaring_index)
+                        if not np.isnan(sin_theta_inv) and not np.isinf(sin_theta_inv):
+                            exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h * h)
+                            exp_factor = np.clip(exp_factor, -700, 700)
+                            rho *= np.exp(exp_factor)
+                    else:
+                        rho = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+                        rho *= np.power(r / R0, -xi)
+                        if sin_theta > 0 and h > 0:
+                            rho *= np.power(sin_theta, -beta - xi + 1.0 / (h * h))
+
+                    # Ensure density is valid
+                    if np.isnan(rho) or np.isinf(rho) or rho <= 0:
+                        rho = 1e-10
+
+                    fluid.density.data[i, j, k] = rho
+
+                    # Isothermal equation of state
+                    cs = h * np.sqrt(G * MSTAR / r)
+
+                    if fluid.energy is not None:
+                        fluid.energy.data[i, j, k] = cs * cs
+
     print("  P3DISO disk initialized successfully!")
 
 
 def p3diso_simulation():
     """
     Run the p3diso simulation.
-    
+
     This is a 3D locally isothermal disk simulation in spherical coordinates
     with a SuperEarth planet.
     """
@@ -230,20 +308,32 @@ def p3diso_simulation():
     print("FARGO3D Python - P3DISO Simulation")
     print("3D Locally Isothermal Disk with Planet")
     print("=" * 60)
-    
+
+    # Check for GPU availability
+    try:
+        import torch
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            print(f"\nGPU detected: {torch.cuda.get_device_name(0)}")
+        else:
+            print("\nNo GPU detected, using CPU")
+    except ImportError:
+        use_gpu = False
+        print("\nPyTorch not available, using CPU")
+
     # Create parameter file
     param_file = "p3diso.par"
     create_p3diso_param_file(param_file)
     print(f"\nCreated parameter file: {param_file}")
-    
+
     # Create planet configuration
     planet_config = "SuperEarth.cfg"
     create_planet_config(planet_config)
     print(f"Created planet config: {planet_config}")
-    
-    # Create simulation
+
+    # Create simulation with GPU support
     print("\nInitializing simulation...")
-    sim = Simulation(param_file=param_file, setup_name="p3diso")
+    sim = Simulation(param_file=param_file, setup_name="p3diso", use_gpu=use_gpu)
     
     # Configure for spherical coordinates
     sim.coordinate_system = CoordinateSystem.SPHERICAL
@@ -302,14 +392,26 @@ def p3diso_analysis():
 def p3diso_quick_test():
     """
     Run a quick test version of p3diso with reduced resolution.
-    
+
     Useful for testing the setup without running a full simulation.
     """
     print("=" * 60)
     print("FARGO3D Python - P3DISO Quick Test")
     print("Reduced resolution for testing")
     print("=" * 60)
-    
+
+    # Check for GPU availability
+    try:
+        import torch
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            print(f"\nGPU detected: {torch.cuda.get_device_name(0)}")
+        else:
+            print("\nNo GPU detected, using CPU")
+    except ImportError:
+        use_gpu = False
+        print("\nPyTorch not available, using CPU")
+
     # Create a reduced parameter file
     content = """# P3DISO quick test parameters
 Setup                   p3diso
@@ -353,15 +455,15 @@ Field                   gasdens
     param_file = "p3diso_test.par"
     with open(param_file, 'w') as f:
         f.write(content)
-    
+
     # Create planet configuration
     planet_config = "SuperEarth.cfg"
     if not os.path.exists(planet_config):
         create_planet_config(planet_config)
-    
-    # Create and run simulation
+
+    # Create and run simulation with GPU support
     print("\nInitializing quick test simulation...")
-    sim = Simulation(param_file=param_file, setup_name="p3diso_test")
+    sim = Simulation(param_file=param_file, setup_name="p3diso_test", use_gpu=use_gpu)
     sim.coordinate_system = CoordinateSystem.SPHERICAL
     
     print("\nInitializing disk...")

@@ -11,8 +11,15 @@ This module handles the source terms in the hydrodynamic equations:
 All operations use PyTorch for GPU acceleration with fully vectorized operations.
 """
 
-import torch
+import numpy as np
 from typing import Optional, TYPE_CHECKING
+
+# Try to import torch for GPU support
+try:
+    import torch
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
 
 if TYPE_CHECKING:
     from ..core.grid import Grid
@@ -23,24 +30,24 @@ if TYPE_CHECKING:
 class Sources:
     """
     Sources class for computing source terms.
-    
+
     Translated from algogas.c - Sources function.
-    
+
     This class coordinates the computation of all source terms
     in the hydrodynamic equations.
     """
-    
-    def __init__(self, grid: 'Grid', params: dict):
+
+    def __init__(self, grid: 'Grid', params):
         """
         Initialize sources.
-        
+
         Args:
             grid: Grid object
-            params: Simulation parameters
+            params: Simulation parameters (dict or Parameters object with .get() method)
         """
         self.grid = grid
         self.params = params
-        
+
         # Get parameters
         self.omega_frame = params.get('OMEGAFRAME', 0.0)
         self.gamma = params.get('GAMMA', 1.4)
@@ -145,13 +152,13 @@ def substep1_x(
 ):
     """
     Compute X momentum source terms.
-    
+
     Translated from substep1_x.c.
-    
+
     In cylindrical coordinates (X = phi):
     - Centrifugal acceleration: vy^2 / r
     - Coriolis acceleration: 2 * omega_frame * vy
-    
+
     Args:
         density: Density field
         vx: X velocity field
@@ -162,53 +169,54 @@ def substep1_x(
         dt: Time step
         omega_frame: Frame rotation rate
     """
-    # Ensure all inputs are torch tensors
-    if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
-    if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
-    if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
-    if not torch.is_tensor(vx_temp):
-        vx_temp = torch.tensor(vx_temp, dtype=torch.float32)
-    
-    # Copy initial velocity
-    vx_temp.copy_(vx)
-    
-    # Add source terms based on coordinate system
-    if grid.coordsys.name == "CYLINDRICAL":
-        # GPU vectorized implementation
+    # Check if using GPU
+    if HAS_TORCH and isinstance(vx, torch.Tensor):
+        # GPU implementation
         device = vx.device
         dtype = vx.dtype
-        
-        # Create radius tensor (Y coordinate in cylindrical)
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        
-        # Centrifugal: vy^2 / r
-        centrifugal = vy ** 2 / ymed
-        
-        # Coriolis: 2 * omega * vy
-        coriolis = 2.0 * omega_frame * vy
-        
-        # Update velocity
-        vx_temp += dt * (centrifugal + coriolis)
-    
-    elif grid.coordsys.name == "SPHERICAL":
-        # GPU vectorized implementation
-        device = vx.device
-        dtype = vx.dtype
-        
-        # Create radius and theta tensors
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-        
-        sin_theta = torch.sin(zmed)
-        
-        # Centrifugal term: (vy^2 + vz^2) / r
-        centrifugal = (vy ** 2 + vz ** 2) / ymed
-        
-        # Update velocity
-        vx_temp += dt * centrifugal
+
+        # Copy initial velocity
+        vx_temp.copy_(vx)
+
+        # Add source terms based on coordinate system
+        if grid.coordsys.name == "CYLINDRICAL":
+            # Create radius tensor (Y coordinate in cylindrical)
+            ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+
+            # Centrifugal: vy^2 / r
+            centrifugal = vy ** 2 / ymed
+
+            # Coriolis: 2 * omega * vy
+            coriolis = 2.0 * omega_frame * vy
+
+            # Update velocity
+            vx_temp += dt * (centrifugal + coriolis)
+
+        elif grid.coordsys.name == "SPHERICAL":
+            # Create radius and theta tensors
+            ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+            zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+
+            sin_theta = torch.sin(zmed)
+
+            # Centrifugal term: (vy^2 + vz^2) / r
+            centrifugal = (vy ** 2 + vz ** 2) / ymed
+
+            # Update velocity
+            vx_temp += dt * centrifugal
+    else:
+        # CPU implementation with NumPy
+        vx_temp[:] = vx
+
+        if grid.coordsys.name == "CYLINDRICAL":
+            ymed = grid.ymed
+            for j in range(len(ymed)):
+                r = ymed[j]
+                for i in range(vx.shape[0]):
+                    for k in range(vx.shape[2]):
+                        centrifugal = vy[i, j, k] ** 2 / r
+                        coriolis = 2.0 * omega_frame * vy[i, j, k]
+                        vx_temp[i, j, k] += dt * (centrifugal + coriolis)
 
 
 def substep1_y(
