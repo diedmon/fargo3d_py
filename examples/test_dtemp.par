@@ -1,0 +1,39 @@
+# Quick test parameters
+Setup                   test
+
+### Disk parameters
+AspectRatio             0.05
+Sigma0                  6.3661977237e-4
+Nu                      1.0e-5
+SigmaSlope              1.0
+FlaringIndex            0.5
+
+### Numerical method parameters
+Disk                    YES
+OmegaFrame              1.0
+Frame                   F
+
+### Boundary conditions - all OPEN for simplicity
+InnerBoundary           open
+OuterBoundary           open
+ZminBoundary            open
+ZmaxBoundary            open
+
+### Mesh parameters (very small for quick test)
+Nx                      16
+Ny                      8
+Nz                      4
+Ymin                    0.6
+Ymax                    1.5
+Zmin                    1.4207963267948966
+Zmax                    1.5707963267948966
+Xmin                    -3.141592653589793
+Xmax                    3.141592653589793
+
+### Output control parameters
+Ntot                    10
+Ninterm                 5
+DT                      0.314159265359
+OutputDir               outputs/test_dtemp
+
+Field                   gasdens

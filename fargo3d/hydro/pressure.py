@@ -22,32 +22,45 @@ except ImportError:
 
 def compute_pressure_iso(
     density,
-    cs: float,
+    cs,
     output: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Compute pressure for isothermal equation of state.
-    
+
     Translated from CompPresIso.c.
-    
+
     Isothermal: P = cs^2 * rho
-    
+
+    In FARGO3D isothermal simulations, the Energy field stores the sound speed (cs),
+    NOT the internal energy. Pressure is computed as P = rho * cs^2.
+
     Args:
         density: Density field
-        cs: Sound speed
+        cs: Sound speed field (stored in Energy field for isothermal)
         output: Output array (optional)
-    
+
     Returns:
         Pressure field
     """
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        pressure = cs * cs * density
+        # cs can be a scalar or a tensor (field)
+        if isinstance(cs, torch.Tensor):
+            pressure = density * cs * cs
+        else:
+            pressure = cs * cs * density
     else:
         if output is not None:
-            np.multiply(density, cs * cs, out=output)
+            if isinstance(cs, np.ndarray):
+                np.multiply(density, cs * cs, out=output)
+            else:
+                np.multiply(density, cs * cs, out=output)
             return output
-        pressure = cs * cs * density
-    
+        if isinstance(cs, np.ndarray):
+            pressure = density * cs * cs
+        else:
+            pressure = cs * cs * density
+
     return pressure
 
 
@@ -259,26 +272,50 @@ class EquationOfState:
 class IsothermalEOS(EquationOfState):
     """
     Isothermal equation of state.
-    
+
     P = cs^2 * rho
+
+    Note: In FARGO3D, the Energy field stores the sound speed (cs) for isothermal
+    simulations, not the internal energy. This allows spatially varying sound speed.
     """
-    
+
     def __init__(self, cs: float = 1.0):
         """
         Initialize isothermal EOS.
-        
+
         Args:
-            cs: Sound speed
+            cs: Sound speed (can be overridden by energy field)
         """
         super().__init__()
         self.cs = cs
-    
+
     def pressure(self, density, energy=None):
-        """Compute pressure."""
+        """
+        Compute pressure.
+
+        Args:
+            density: Density field
+            energy: Energy field (stores cs for isothermal in FARGO3D)
+                   If provided, uses this as sound speed instead of self.cs
+        """
+        if energy is not None:
+            # Use energy field as sound speed (FARGO3D convention)
+            return compute_pressure_iso(density, energy)
         return compute_pressure_iso(density, self.cs)
-    
+
     def sound_speed(self, density, pressure=None, energy=None):
-        """Compute sound speed (constant for isothermal)."""
+        """
+        Compute sound speed.
+
+        Args:
+            density: Density field
+            pressure: Pressure field (unused for isothermal)
+            energy: Energy field (stores cs for isothermal in FARGO3D)
+                   If provided, returns this as sound speed
+        """
+        if energy is not None:
+            # Energy field stores cs in FARGO3D isothermal simulations
+            return energy
         if HAS_TORCH and isinstance(density, torch.Tensor):
             return self.cs * torch.ones_like(density)
         return self.cs * np.ones_like(density)

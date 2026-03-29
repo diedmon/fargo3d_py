@@ -34,7 +34,11 @@ class Transport:
     Translated from transport.c and algogas.c - Transport function.
 
     This class coordinates the transport of all quantities
-    using directional splitting (X, Y, Z directions).
+    using directional splitting.
+
+    FARGO3D transport order: Z → Y → X (for FARGO algorithm)
+
+    For FARGO, the X transport uses residual velocity while Y and Z use total velocity.
     """
 
     def __init__(self, grid: 'Grid', params):
@@ -53,61 +57,113 @@ class Transport:
         self.transport_y = True
         self.transport_z = True
 
-    def __call__(self, fluid: 'Fluid', dt: float):
+        # Check if FARGO mode
+        self.use_fargo = not params.get("STANDARD", False)
+
+    def __call__(self, fluid: 'Fluid', dt: float, isothermal: bool = True):
         """
-        Perform transport for all quantities.
+        Perform Z and Y transport (before FARGO residual computation).
+
+        FARGO3D transport order (from transport.c):
+        1. Z transport (with total velocity) - if NZ > 1
+        2. Y transport (with total velocity) - if NY > 1
+        3. X transport is handled separately for FARGO (after residual computation)
 
         Args:
             fluid: Fluid object
             dt: Time step
+            isothermal: Whether simulation is isothermal.
         """
-        # Transport in X direction
-        if self.transport_x:
-            transport_x(
-                fluid.density.data,
-                fluid.vx_temp.data,
-                fluid.vy_temp.data,
-                fluid.vz_temp.data,
-                fluid.energy.data if fluid.energy is not None else None,
-                self.grid,
-                dt,
-            )
-
-        # Transport in Y direction
-        if self.transport_y:
-            transport_y(
-                fluid.density.data,
-                fluid.vx_temp.data,
-                fluid.vy_temp.data,
-                fluid.vz_temp.data,
-                fluid.energy.data if fluid.energy is not None else None,
-                self.grid,
-                dt,
-            )
-
-        # Transport in Z direction
-        if self.transport_z:
+        # Transport in Z direction first (FARGO3D order)
+        if self.transport_z and self.grid.nz > 1:
             transport_z(
                 fluid.density.data,
-                fluid.vx_temp.data,
-                fluid.vy_temp.data,
-                fluid.vz_temp.data,
-                fluid.energy.data if fluid.energy is not None else None,
+                fluid.vx.data,       # Use vx (total velocity before FARGO)
+                fluid.vy.data,
+                fluid.vz.data,
+                fluid.vx.data,       # Velocity field to UPDATE
+                fluid.vy.data,
+                fluid.vz.data,
+                fluid.energy.data if fluid.energy is not None and not isothermal else None,
                 self.grid,
                 dt,
             )
 
+        # Transport in Y direction (FARGO3D order)
+        if self.transport_y and self.grid.ny > 1:
+            transport_y(
+                fluid.density.data,
+                fluid.vx.data,       # Use vx (total velocity before FARGO)
+                fluid.vy.data,
+                fluid.vz.data,
+                fluid.vx.data,       # Velocity field to UPDATE
+                fluid.vy.data,
+                fluid.vz.data,
+                fluid.energy.data if fluid.energy is not None and not isothermal else None,
+                self.grid,
+                dt,
+            )
 
-def transport_x(density, vx, vy, vz, energy, grid: 'Grid', dt: float):
-    """Transport quantities in X direction."""
+    def transport_x_only(self, fluid: 'Fluid', dt: float, isothermal: bool = True):
+        """
+        Perform X transport with residual velocity (FARGO mode).
+
+        Called after fargo_step which sets:
+        - vx = residual velocity
+        - vx_temp = fractional residual velocity
+
+        Args:
+            fluid: Fluid object
+            dt: Time step
+            isothermal: Whether simulation is isothermal.
+        """
+        if not self.transport_x or self.grid.nx <= 1:
+            return
+
+        # For FARGO, use vx_temp (fractional residual) as advection velocity
+        transport_x(
+            fluid.density.data,
+            fluid.vx_temp.data,  # FARGO: fractional residual
+            fluid.vy_temp.data,
+            fluid.vz_temp.data,
+            fluid.vx.data,       # Velocity field to UPDATE
+            fluid.vy.data,
+            fluid.vz.data,
+            fluid.energy.data if fluid.energy is not None and not isothermal else None,
+            self.grid,
+            dt,
+        )
+
+
+def transport_x(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid: 'Grid', dt: float):
+    """
+    Transport quantities in X direction.
+
+    Args:
+        density: Density field (updated in place)
+        vx_adv: X advection velocity (residual velocity for FARGO)
+        vy_adv: Y advection velocity
+        vz_adv: Z advection velocity
+        vx_out: X velocity field to UPDATE (main velocity field)
+        vy_out: Y velocity field to UPDATE
+        vz_out: Z velocity field to UPDATE
+        energy: Energy field (optional, for adiabatic)
+        grid: Grid object
+        dt: Time step
+    """
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        _transport_x_gpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_x_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
     else:
-        _transport_x_cpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_x_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
 
 
-def _transport_x_gpu(density, vx, vy, vz, energy, grid, dt):
-    """GPU implementation of X transport."""
+def _transport_x_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
+    """
+    GPU implementation of X transport.
+
+    Uses vx_adv (residual velocity) for advection but updates vx_out (main velocity).
+    This is the FARGO3D approach: advection velocity is residual, output is main field.
+    """
     nx, ny, nz = density.shape
     device = density.device
     dtype = density.dtype
@@ -129,39 +185,56 @@ def _transport_x_gpu(density, vx, vy, vz, energy, grid, dt):
             zmed_tensor = torch.tensor(zmed, device=device, dtype=dtype)
             dx_3d = dx_3d * torch.sin(zmed_tensor.view(1, 1, -1))
 
-    _advect_vanleer_gpu(density, vx, dx_3d, dt, dim=0, periodic=True)
+    # Advect density with residual velocity
+    _advect_vanleer_gpu(density, vx_adv, dx_3d, dt, dim=0, periodic=True)
 
-    momentum_x = density * vx
-    _advect_vanleer_gpu(momentum_x, vx, dx_3d, dt, dim=0, periodic=True)
-    vx.copy_(momentum_x / (density + 1e-30))
+    # Advect momenta with residual velocity, then divide by density to get updated main velocities
+    # This matches FARGO3D: momentum advection uses residual velocity
+    momentum_x = density * vx_out
+    _advect_vanleer_gpu(momentum_x, vx_adv, dx_3d, dt, dim=0, periodic=True)
+    vx_out.copy_(momentum_x / (density + 1e-30))
 
-    momentum_y = density * vy
-    _advect_vanleer_gpu(momentum_y, vx, dx_3d, dt, dim=0, periodic=True)
-    vy.copy_(momentum_y / (density + 1e-30))
+    momentum_y = density * vy_out
+    _advect_vanleer_gpu(momentum_y, vx_adv, dx_3d, dt, dim=0, periodic=True)
+    vy_out.copy_(momentum_y / (density + 1e-30))
 
-    momentum_z = density * vz
-    _advect_vanleer_gpu(momentum_z, vx, dx_3d, dt, dim=0, periodic=True)
-    vz.copy_(momentum_z / (density + 1e-30))
+    momentum_z = density * vz_out
+    _advect_vanleer_gpu(momentum_z, vx_adv, dx_3d, dt, dim=0, periodic=True)
+    vz_out.copy_(momentum_z / (density + 1e-30))
 
     if energy is not None:
-        _advect_vanleer_gpu(energy, vx, dx_3d, dt, dim=0, periodic=True)
+        _advect_vanleer_gpu(energy, vx_adv, dx_3d, dt, dim=0, periodic=True)
 
 
-def _transport_x_cpu(density, vx, vy, vz, energy, grid, dt):
+def _transport_x_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
     """CPU implementation of X transport."""
     # Simple CPU fallback
     pass
 
 
-def transport_y(density, vx, vy, vz, energy, grid: 'Grid', dt: float):
-    """Transport quantities in Y direction."""
+def transport_y(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid: 'Grid', dt: float):
+    """
+    Transport quantities in Y direction.
+
+    Args:
+        density: Density field (updated in place)
+        vx_adv: X advection velocity
+        vy_adv: Y advection velocity
+        vz_adv: Z advection velocity
+        vx_out: X velocity field to UPDATE
+        vy_out: Y velocity field to UPDATE
+        vz_out: Z velocity field to UPDATE
+        energy: Energy field (optional)
+        grid: Grid object
+        dt: Time step
+    """
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        _transport_y_gpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_y_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
     else:
-        _transport_y_cpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_y_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
 
 
-def _transport_y_gpu(density, vx, vy, vz, energy, grid, dt):
+def _transport_y_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
     """GPU implementation of Y transport."""
     nx, ny, nz = density.shape
     device = density.device
@@ -173,38 +246,52 @@ def _transport_y_gpu(density, vx, vy, vz, energy, grid, dt):
     dy = grid.dy[nghy:] if nghy > 0 else grid.dy
     dy_3d = torch.tensor(dy, device=device, dtype=dtype).view(1, -1, 1)
 
-    _advect_vanleer_gpu(density, vy, dy_3d, dt, dim=1, periodic=False)
+    _advect_vanleer_gpu(density, vy_adv, dy_3d, dt, dim=1, periodic=False)
 
-    momentum_x = density * vx
-    _advect_vanleer_gpu(momentum_x, vy, dy_3d, dt, dim=1, periodic=False)
-    vx.copy_(momentum_x / (density + 1e-30))
+    momentum_x = density * vx_out
+    _advect_vanleer_gpu(momentum_x, vy_adv, dy_3d, dt, dim=1, periodic=False)
+    vx_out.copy_(momentum_x / (density + 1e-30))
 
-    momentum_y = density * vy
-    _advect_vanleer_gpu(momentum_y, vy, dy_3d, dt, dim=1, periodic=False)
-    vy.copy_(momentum_y / (density + 1e-30))
+    momentum_y = density * vy_out
+    _advect_vanleer_gpu(momentum_y, vy_adv, dy_3d, dt, dim=1, periodic=False)
+    vy_out.copy_(momentum_y / (density + 1e-30))
 
-    momentum_z = density * vz
-    _advect_vanleer_gpu(momentum_z, vy, dy_3d, dt, dim=1, periodic=False)
-    vz.copy_(momentum_z / (density + 1e-30))
+    momentum_z = density * vz_out
+    _advect_vanleer_gpu(momentum_z, vy_adv, dy_3d, dt, dim=1, periodic=False)
+    vz_out.copy_(momentum_z / (density + 1e-30))
 
     if energy is not None:
-        _advect_vanleer_gpu(energy, vy, dy_3d, dt, dim=1, periodic=False)
+        _advect_vanleer_gpu(energy, vy_adv, dy_3d, dt, dim=1, periodic=False)
 
 
-def _transport_y_cpu(density, vx, vy, vz, energy, grid, dt):
+def _transport_y_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
     """CPU implementation of Y transport."""
     pass
 
 
-def transport_z(density, vx, vy, vz, energy, grid: 'Grid', dt: float):
-    """Transport quantities in Z direction."""
+def transport_z(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid: 'Grid', dt: float):
+    """
+    Transport quantities in Z direction.
+
+    Args:
+        density: Density field (updated in place)
+        vx_adv: X advection velocity
+        vy_adv: Y advection velocity
+        vz_adv: Z advection velocity
+        vx_out: X velocity field to UPDATE
+        vy_out: Y velocity field to UPDATE
+        vz_out: Z velocity field to UPDATE
+        energy: Energy field (optional)
+        grid: Grid object
+        dt: Time step
+    """
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        _transport_z_gpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_z_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
     else:
-        _transport_z_cpu(density, vx, vy, vz, energy, grid, dt)
+        _transport_z_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt)
 
 
-def _transport_z_gpu(density, vx, vy, vz, energy, grid, dt):
+def _transport_z_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
     """GPU implementation of Z transport."""
     nx, ny, nz = density.shape
     device = density.device
@@ -216,25 +303,25 @@ def _transport_z_gpu(density, vx, vy, vz, energy, grid, dt):
     dz = grid.dz[nghz:] if nghz > 0 else grid.dz
     dz_3d = torch.tensor(dz, device=device, dtype=dtype).view(1, 1, -1)
 
-    _advect_vanleer_gpu(density, vz, dz_3d, dt, dim=2, periodic=False)
+    _advect_vanleer_gpu(density, vz_adv, dz_3d, dt, dim=2, periodic=False)
 
-    momentum_x = density * vx
-    _advect_vanleer_gpu(momentum_x, vz, dz_3d, dt, dim=2, periodic=False)
-    vx.copy_(momentum_x / (density + 1e-30))
+    momentum_x = density * vx_out
+    _advect_vanleer_gpu(momentum_x, vz_adv, dz_3d, dt, dim=2, periodic=False)
+    vx_out.copy_(momentum_x / (density + 1e-30))
 
-    momentum_y = density * vy
-    _advect_vanleer_gpu(momentum_y, vz, dz_3d, dt, dim=2, periodic=False)
-    vy.copy_(momentum_y / (density + 1e-30))
+    momentum_y = density * vy_out
+    _advect_vanleer_gpu(momentum_y, vz_adv, dz_3d, dt, dim=2, periodic=False)
+    vy_out.copy_(momentum_y / (density + 1e-30))
 
-    momentum_z = density * vz
-    _advect_vanleer_gpu(momentum_z, vz, dz_3d, dt, dim=2, periodic=False)
-    vz.copy_(momentum_z / (density + 1e-30))
+    momentum_z = density * vz_out
+    _advect_vanleer_gpu(momentum_z, vz_adv, dz_3d, dt, dim=2, periodic=False)
+    vz_out.copy_(momentum_z / (density + 1e-30))
 
     if energy is not None:
-        _advect_vanleer_gpu(energy, vz, dz_3d, dt, dim=2, periodic=False)
+        _advect_vanleer_gpu(energy, vz_adv, dz_3d, dt, dim=2, periodic=False)
 
 
-def _transport_z_cpu(density, vx, vy, vz, energy, grid, dt):
+def _transport_z_cpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, energy, grid, dt):
     """CPU implementation of Z transport."""
     pass
 
@@ -262,7 +349,7 @@ def _advect_vanleer_gpu(field, velocity, dxyz, dt, dim=0, periodic=True):
         if dim == 0:
             field_left[1:, :, :] = field[:-1, :, :]
             field_left[0, :, :] = field[0, :, :]
-            field_right[:-1, :, :] = field[1:, :, :]
+            field_right[:-1, :, :] = field[1, :, :]
             field_right[-1, :, :] = field[-1, :, :]
         elif dim == 1:
             field_left[:, 1:, :] = field[:, :-1, :]
@@ -336,9 +423,10 @@ def advect_field(field, velocity, direction: str, grid: 'Grid', dt: float):
         grid: Grid object
         dt: Time step
     """
+    # Create dummy output arrays for single field advection
     if direction == 'x':
-        transport_x(field, velocity, velocity, velocity, None, grid, dt)
+        transport_x(field, velocity, velocity, velocity, velocity, velocity, velocity, None, grid, dt)
     elif direction == 'y':
-        transport_y(field, velocity, velocity, velocity, None, grid, dt)
+        transport_y(field, velocity, velocity, velocity, velocity, velocity, velocity, None, grid, dt)
     elif direction == 'z':
-        transport_z(field, velocity, velocity, velocity, None, grid, dt)
+        transport_z(field, velocity, velocity, velocity, velocity, velocity, velocity, None, grid, dt)

@@ -10,6 +10,7 @@ All operations use PyTorch for GPU acceleration.
 """
 
 import torch
+import numpy as np
 from typing import Optional, List
 
 # Import compute_vmed for FARGO CFL
@@ -32,20 +33,29 @@ def compute_cfl(
     gamma: float = 1.4,
     isothermal: bool = True,
     vx_med=None,
+    viscosity: float = 0.0,
 ) -> float:
     """
     Compute the CFL time step.
 
-    Translated from cfl.c.
+    Translated from cfl.c and cfl_b.c.
 
-    The CFL condition requires that the time step is small enough that
-    information does not travel more than one cell per time step:
+    FARGO3D uses a comprehensive CFL formula:
+    dt = CFL / sqrt(cfl1^2 + cfl2^2 + cfl3^2 + cfl4^2 + cfl5^2 + cfl7^2)
 
-    dt < min(dx / (|v| + cs))
+    Where:
+    - cfl1 = cs/dx (sound speed)
+    - cfl2 = |vx_residual|/dx (FARGO: residual velocity in X)
+    - cfl3 = |vy|/dy (radial velocity)
+    - cfl4 = |vz|/dz (vertical velocity)
+    - cfl5 = velocity differences (for artificial viscosity)
+    - cfl7 = viscosity term
 
-    For FARGO simulations, the azimuthal (X) direction uses residual velocity
-    (vx - vx_med) because the FARGO algorithm handles mean flow by shifting.
-    This allows much larger time steps.
+    Additionally, cfl_b.c computes a SHEAR LIMIT:
+    shearlimit = CFL * dx / |vx_med[j]/r[j] - vx_med[j+1]/r[j+1]|
+
+    This shear limit is critical for FARGO simulations - it constrains
+    the time step based on differential rotation between adjacent radial zones.
 
     Args:
         density: Density field
@@ -59,6 +69,7 @@ def compute_cfl(
         gamma: Adiabatic index
         isothermal: Whether simulation is isothermal
         vx_med: Azimuthal mean velocity (2D array) for FARGO CFL
+        viscosity: Kinematic viscosity (NU parameter)
 
     Returns:
         Time step satisfying CFL condition
@@ -72,42 +83,41 @@ def compute_cfl(
         vy = torch.tensor(vy, dtype=torch.float32)
     if not torch.is_tensor(vz):
         vz = torch.tensor(vz, dtype=torch.float32)
-    
+
     # Compute sound speed field
     # FARGO3D has three EOS types:
     # 1. Globally isothermal: constant cs parameter, no energy field
-    # 2. Locally isothermal: energy field contains cs^2 at each cell
-    # 3. Adiabatic: energy field contains internal energy, cs = sqrt(gamma*P/rho)
+    # 2. Locally isothermal: energy field contains cs (sound speed) at each cell
+    #    (NOT cs^2! See condinit.c: e[l] = h*sqrt(G*MSTAR/r) which is cs)
+    # 3. Adiabatic: energy field contains internal energy, cs = sqrt(gamma*(gamma-1)*E/rho)
     if energy is not None:
         # Locally isothermal or adiabatic - use energy field
         if not torch.is_tensor(energy):
             energy = torch.tensor(energy, dtype=torch.float32)
         if isothermal:
-            # Locally isothermal: energy = cs^2 directly
-            cs_field = torch.sqrt(energy + 1e-30)
+            # Locally isothermal: energy stores cs directly (FARGO3D convention)
+            # See cfl.c line 156-157: soundspeed2 = cs[ll]*cs[ll]
+            cs_field = energy
         else:
             # Adiabatic: cs = sqrt(gamma * P / rho) = sqrt(gamma*(gamma-1)*E/rho)
-            pressure = (gamma - 1) * energy
-            cs_field = torch.sqrt(gamma * pressure / (density + 1e-30))
+            cs_field = torch.sqrt(gamma * (gamma - 1) * energy / (density + 1e-30))
     else:
         # Globally isothermal: use constant cs parameter
         cs_field = cs * torch.ones_like(density)
-    
+
     # Get cell sizes
     dx = grid.dx
 
     device = density.device
     dtype = density.dtype
 
-    # Compute maximum signal speeds
-    # In cylindrical/spherical, need to account for geometry
     # Get ghost cell counts for proper indexing
     nghy = grid.nghy if hasattr(grid, 'nghy') else 0
     nghz = grid.nghz if hasattr(grid, 'nghz') else 0
 
+    # Build cell size arrays accounting for geometry
     if hasattr(grid, 'ymed'):
         # Non-Cartesian: scale dx by radius
-        # Use only active cell coordinates (excluding ghost cells)
         ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
         ymed = torch.tensor(ymed_active, device=device, dtype=dtype)
         dx_3d = torch.tensor(dx, device=device, dtype=dtype).view(-1, 1, 1) * ymed.view(1, -1, 1)
@@ -123,38 +133,150 @@ def compute_cfl(
     dz_active = grid.dz[nghz:nghz + grid.nz] if len(grid.dz) > grid.nz else grid.dz
     dy_3d = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
     dz_3d = torch.tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
-    
-    # Compute time step from each direction
-    # For FARGO: X direction uses residual velocity (vx - vx_med)
-    # This is the key insight - FARGO handles mean flow by shifting,
-    # so only residual velocities need CFL constraint
 
+    # Get minimum dx for shear limit (FARGO3D uses Mindx)
+    mindx = np.min(dx)
+
+    # FARGO3D CFL formula (line 249 in cfl.c):
+    # dtime[ll] = CFL/sqrt(cfl1^2 + cfl2^2 + cfl3^2 + cfl4^2 + cfl5^2 + cfl7^2)
+
+    # cfl1: sound speed term (max over directions)
+    cfl1_x = cs_field / dx_3d
+    cfl1_y = cs_field / dy_3d
+    cfl1_z = cs_field / dz_3d
+    cfl1 = torch.maximum(torch.maximum(cfl1_x, cfl1_y), cfl1_z)
+
+    # cfl2: X velocity term (FARGO uses residual velocity)
     if vx_med is not None:
         # FARGO mode: use residual velocity for X direction
         if not torch.is_tensor(vx_med):
             vx_med = torch.tensor(vx_med, device=device, dtype=dtype)
         # Broadcast vx_med (ny, nz) to (nx, ny, nz) and compute residual
         vx_residual = vx - vx_med.view(1, vx_med.shape[0], vx_med.shape[1])
-        speed_x = torch.abs(vx_residual) + cs_field
+        # FARGO3D uses max(|vx_residual[i]|, |vx_residual[i+1]|)
+        vx_shifted = torch.roll(vx_residual, -1, dims=0)
+        vx_max = torch.maximum(torch.abs(vx_residual), torch.abs(vx_shifted))
+        cfl2 = vx_max / dx_3d
     else:
         # Standard mode: use total velocity
-        speed_x = torch.abs(vx) + cs_field
+        vx_shifted = torch.roll(vx, -1, dims=0)
+        vx_max = torch.maximum(torch.abs(vx), torch.abs(vx_shifted))
+        cfl2 = vx_max / dx_3d
 
-    dt_x = torch.min(dx_3d / (speed_x + 1e-30))
+    # cfl3: Y velocity term
+    vy_shifted = torch.roll(vy, -1, dims=1)
+    vy_max = torch.maximum(torch.abs(vy), torch.abs(vy_shifted))
+    cfl3 = vy_max / dy_3d
 
-    speed_y = torch.abs(vy) + cs_field
-    dt_y = torch.min(dy_3d / (speed_y + 1e-30))
+    # cfl4: Z velocity term
+    vz_shifted = torch.roll(vz, -1, dims=2)
+    vz_max = torch.maximum(torch.abs(vz), torch.abs(vz_shifted))
+    cfl4 = vz_max / dz_3d
 
-    speed_z = torch.abs(vz) + cs_field
-    dt_z = torch.min(dz_3d / (speed_z + 1e-30))
+    # cfl5: velocity difference term (for artificial viscosity)
+    # FARGO3D: cfl5 = max(|vx[i+1]-vx[i]|/dx, |vy[j+1]-vy[j]|/dy, |vz[k+1]-vz[k]|/dz) * 4*CVNR
+    dvx = torch.abs(vx_shifted - vx) / dx_3d
+    dvy = torch.abs(vy_shifted - vy) / dy_3d
+    dvz = torch.abs(vz_shifted - vz) / dz_3d
+    cfl5 = torch.maximum(torch.maximum(dvx, dvy), dvz) * 4.0 * CVNR
 
-    # Minimum time step
-    dt = min(dt_x.item(), dt_y.item(), dt_z.item())
+    # cfl7: viscosity term
+    # FARGO3D: cfl7 = 4 * viscosity * (max(1/dx, 1/dy, 1/dz))^2
+    if viscosity > 0:
+        inv_dx = 1.0 / dx_3d
+        inv_dy = 1.0 / dy_3d
+        inv_dz = 1.0 / dz_3d
+        inv_max = torch.maximum(torch.maximum(inv_dx, inv_dy), inv_dz)
+        cfl7 = 4.0 * viscosity * inv_max ** 2
+    else:
+        cfl7 = torch.zeros_like(cfl1)
 
-    # Apply CFL safety factor
-    dt *= cfl_factor
-    
+    # Compute per-cell time step using FARGO3D formula
+    cfl_sum_sq = cfl1**2 + cfl2**2 + cfl3**2 + cfl4**2 + cfl5**2 + cfl7**2
+    dt_per_cell = cfl_factor / torch.sqrt(cfl_sum_sq + 1e-30)
+
+    # Take minimum across all cells (like FARGO3D's reduction_full_MIN)
+    dt = torch.min(dt_per_cell).item()
+
+    # CRITICAL: Compute shear limit from cfl_b.c
+    # This is essential for FARGO simulations with Keplerian differential rotation
+    # FARGO3D: shearlimit = CFL * Mindx / |vxmed[j]/r[j] - vxmed[j+1]/r[j+1]|
+    if vx_med is not None and hasattr(grid, 'ymed'):
+        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
+        shear_limit = compute_shear_limit(
+            vx_med, ymed_active, zmed_active, cfl_factor, mindx,
+            grid.coordsys.name, device, dtype
+        )
+        if shear_limit < dt:
+            dt = shear_limit
+
     return dt
+
+
+def compute_shear_limit(
+    vx_med,
+    ymed: np.ndarray,
+    zmed: np.ndarray,
+    cfl_factor: float,
+    mindx: float,
+    coordsys_name: str,
+    device,
+    dtype,
+) -> float:
+    """
+    Compute shear limit for FARGO CFL.
+
+    Translated from cfl_b.c.
+
+    In a Keplerian disk, the azimuthal velocity varies with radius:
+    v_phi ∝ r^(-1/2)
+
+    This creates shear between adjacent radial zones. The FARGO algorithm
+    handles this by shifting, but there's a limit on how much shear can
+    be handled in one time step.
+
+    The shear limit formula from FARGO3D cfl_b.c (lines 23-27):
+    - Cartesian: shearlimit = CFL * dx / |vxmed[j] - vxmed[j+1]|
+    - Cylindrical/Spherical: shearlimit = CFL * dx / |vxmed[j]/r[j] - vxmed[j+1]/r[j+1]|
+
+    Note: For spherical coordinates, FARGO3D uses the same formula as cylindrical
+    (divides by radius only, not r*sin(theta)). This is valid for thin disks
+    near the equatorial plane where sin(theta) ≈ 1.
+
+    Args:
+        vx_med: Azimuthal mean velocity (2D: ny x nz)
+        ymed: Radial coordinates
+        zmed: Vertical/colatitude coordinates (unused, kept for API consistency)
+        cfl_factor: CFL safety factor
+        mindx: Minimum dx (from grid)
+        coordsys_name: Coordinate system name ("CYLINDRICAL", "SPHERICAL", etc.)
+        device: Torch device
+        dtype: Torch dtype
+
+    Returns:
+        Shear limit time step
+    """
+    if not torch.is_tensor(vx_med):
+        vx_med = torch.tensor(vx_med, device=device, dtype=dtype)
+
+    ny, nz = vx_med.shape
+
+    if coordsys_name == "CARTESIAN":
+        # Cartesian: shearlimit = CFL * dx / |vxmed[j] - vxmed[j+1]|
+        vxmed_shifted = torch.roll(vx_med, -1, dims=0)
+        v_diff = torch.abs(vx_med - vxmed_shifted)
+        v_diff[-1, :] = v_diff[-2, :]
+        shear_limit = cfl_factor * mindx / (torch.max(v_diff) + 1e-30)
+    else:
+        # Cylindrical/Spherical: shearlimit = CFL * dx / |vxmed[j]/r[j] - vxmed[j+1]/r[j+1]|
+        ymed_tensor = torch.tensor(ymed, device=device, dtype=dtype)
+        omega = vx_med / ymed_tensor.view(-1, 1)
+        omega_shifted = torch.roll(omega, -1, dims=0)
+        omega_diff = torch.abs(omega - omega_shifted)
+        omega_diff[-1, :] = omega_diff[-2, :]
+        shear_limit = cfl_factor * mindx / (torch.max(omega_diff) + 1e-30)
+
+    return shear_limit.item()
 
 
 def cfl_condition(
@@ -230,14 +352,18 @@ def cfl_fluids_min(
     gamma: float = 1.4,
     isothermal: bool = True,
     use_fargo: bool = True,
+    viscosity: float = 0.0,
 ) -> float:
     """
     Compute minimum CFL time step across all fluids.
 
     Translated from cfl_fluids_min.c.
 
-    For FARGO simulations, computes vx_med (azimuthal mean velocity) and
-    uses residual velocity for X-direction CFL constraint.
+    For FARGO simulations, uses vx_med (azimuthal mean velocity) and
+    residual velocity for X-direction CFL constraint.
+
+    IMPORTANT: vx_med must be computed BEFORE calling this function,
+    at the top of the DT loop (like in FARGO3D main.c).
 
     Args:
         fluids: List of Fluid objects
@@ -247,6 +373,7 @@ def cfl_fluids_min(
         gamma: Adiabatic index
         isothermal: Whether simulation is isothermal
         use_fargo: Whether to use FARGO CFL (residual velocity for X)
+        viscosity: Kinematic viscosity (NU parameter)
 
     Returns:
         Minimum time step across all fluids
@@ -254,12 +381,12 @@ def cfl_fluids_min(
     min_dt = float('inf')
 
     for fluid in fluids:
-        # Compute vx_med for FARGO CFL
+        # Use pre-computed vx_med (should be computed at top of DT loop)
         vx_med = None
         if use_fargo and fluid.vx_med is not None:
             vx_med = fluid.vx_med.data
         elif use_fargo:
-            # Compute vx_med on the fly
+            # Fallback: compute vx_med on the fly (should not happen normally)
             vx_med = compute_vmed(fluid.vx.data, grid)
 
         dt = compute_cfl(
@@ -274,7 +401,8 @@ def cfl_fluids_min(
             gamma=gamma,
             isothermal=isothermal,
             vx_med=vx_med,
+            viscosity=viscosity,
         )
         min_dt = min(min_dt, dt)
-    
+
     return min_dt

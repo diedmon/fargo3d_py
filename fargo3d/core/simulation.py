@@ -14,6 +14,14 @@ import time
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 
+import numpy as np
+
+try:
+    import torch
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
 from .grid import Grid, CoordinateSystem
 from .field import Field, Field2D, allocate_fields
 from .fluid import Fluid, create_fluids, GAS, DUST
@@ -24,7 +32,7 @@ from ..hydro.cfl import compute_cfl, cfl_fluids_min
 from ..hydro.pressure import compute_pressure_iso, compute_pressure_adi
 from ..hydro.sources import Sources
 from ..hydro.transport import Transport
-from ..fargo.algorithm import fargo_step
+from ..fargo.algorithm import fargo_step, compute_vmed
 from ..boundary.ghosts import fill_ghost_cells
 from ..boundary.conditions import apply_boundary_conditions
 
@@ -303,11 +311,18 @@ class Simulation:
         for i in range(start_step, ntot + 1):
             # Time step loop
             self.time_info.timestep = i
-            
+
             # Inner time stepping loop (CFL-controlled)
             dtemp = 0.0
             while dtemp < dt:
-                # Compute CFL time step
+                # FARGO: Compute vx_med BEFORE CFL (like in original FARGO3D main.c)
+                # This ensures the azimuthal mean velocity is fresh for accurate CFL
+                # Original FARGO3D: ComputeVmed(Vx) is called at top of DT loop, before cfl()
+                if not self.params.get("STANDARD", False):
+                    for fluid in self.fluids:
+                        fluid.vx_med.data = compute_vmed(fluid.vx.data, self.grid)
+
+                # Compute CFL time step (now uses fresh vx_med for residual velocity)
                 step_dt = self.compute_cfl()
                 
                 # Adjust final step
@@ -324,7 +339,6 @@ class Simulation:
                 dtemp += step_dt
                 self.time_info.physical_time += step_dt
                 self.time_info.dt = step_dt
-                print(dtemp, step_dt)
             
             # Write outputs at intervals
             if i % ninterm == 0:
@@ -349,6 +363,8 @@ class Simulation:
         isothermal = not self.params.get("ADIABATIC", False)
         gamma = self.params.get("GAMMA", 1.4)
         cs = self.params.get("CS", 1.0)
+        viscosity = self.params.get("NU", 0.0)
+        use_fargo = not self.params.get("STANDARD", False)
 
         # Use the correct CFL computation from cfl.py
         return cfl_fluids_min(
@@ -358,6 +374,8 @@ class Simulation:
             cs=cs,
             gamma=gamma,
             isothermal=isothermal,
+            use_fargo=use_fargo,
+            viscosity=viscosity,
         )
     
     def sources(self, dt: float):
@@ -383,6 +401,11 @@ class Simulation:
 
         Translated from algogas.c - Transport function.
 
+        FARGO3D transport order (from transport.c):
+        1. Z transport (with total velocity)
+        2. Y transport (with total velocity)
+        3. X transport (with FARGO residual velocity for FARGO mode)
+
         Args:
             dt: Time step
         """
@@ -390,13 +413,31 @@ class Simulation:
         if not hasattr(self, '_transport_handler'):
             self._transport_handler = Transport(self.grid, self.params)
 
-        for fluid in self.fluids:
-            # FARGO algorithm (if enabled)
-            if not self.params.get("STANDARD", False):
-                fargo_step(fluid, self.grid, dt, self.omega_frame)
+        # Get isothermal flag - FARGO3D only transports energy for ADIABATIC simulations
+        isothermal = not self.params.get("ADIABATIC", False)
 
-            # Transport step
-            self._transport_handler(fluid, dt)
+        for fluid in self.fluids:
+            # FARGO3D: Copy vx_temp to vx before FARGO residual computation
+            # This ensures vx contains the total velocity for Y and Z transport
+            if not self.params.get("STANDARD", False):
+                fluid.copy_velocities_from_temp()  # vx = vx_temp (total velocity)
+
+            # Z and Y transport use vx (total velocity for FARGO, or vx_temp for standard)
+            # FARGO3D transport.c: Z and Y happen BEFORE ComputeResidual
+            self._transport_handler(fluid, dt, isothermal=isothermal)
+
+            # FARGO: X transport with residual velocity
+            # FARGO3D transport.c: ComputeResidual happens just before X advection
+            if not self.params.get("STANDARD", False):
+                # Compute FARGO residual (sets vx = residual, vx_temp = fractional)
+                fargo_step(fluid, self.grid, dt, self.omega_frame, isothermal=isothermal)
+
+                # X transport with residual velocity (vx_temp = fractional)
+                self._transport_handler.transport_x_only(fluid, dt, isothermal=isothermal)
+
+                # Shift after X advection
+                from ..fargo.algorithm import fargo_shift
+                fargo_shift(fluid, self.grid, isothermal=isothermal)
 
         # Fill ghost cells
         for fluid in self.fluids:
@@ -555,14 +596,22 @@ class Simulation:
             fluid_path = os.path.join(output_path, fluid.name)
 
             if os.path.exists(fluid_path):
-                fluid.density.data[:] = np.load(os.path.join(fluid_path, "density.npy"))
-                fluid.vx.data[:] = np.load(os.path.join(fluid_path, "vx.npy"))
-                fluid.vy.data[:] = np.load(os.path.join(fluid_path, "vy.npy"))
-                fluid.vz.data[:] = np.load(os.path.join(fluid_path, "vz.npy"))
+                def load_to_field(field, filepath):
+                    """Load numpy array into field, converting to torch if needed."""
+                    arr = np.load(filepath)
+                    if fluid.use_gpu:
+                        field.data[:] = torch.from_numpy(arr).to(field.data.device)
+                    else:
+                        field.data[:] = arr
+
+                load_to_field(fluid.density, os.path.join(fluid_path, "density.npy"))
+                load_to_field(fluid.vx, os.path.join(fluid_path, "vx.npy"))
+                load_to_field(fluid.vy, os.path.join(fluid_path, "vy.npy"))
+                load_to_field(fluid.vz, os.path.join(fluid_path, "vz.npy"))
 
                 energy_file = os.path.join(fluid_path, "energy.npy")
                 if os.path.exists(energy_file) and fluid.energy is not None:
-                    fluid.energy.data[:] = np.load(energy_file)
+                    load_to_field(fluid.energy, energy_file)
             else:
                 # Fallback: try loading from VTK files
                 self._load_field_from_vtk(fluid.density, output_path, f"{fluid.name}_density")

@@ -41,42 +41,109 @@ def fargo_step(
     grid: 'Grid',
     dt: float,
     omega_frame: float = 0.0,
+    isothermal: bool = True,
 ):
     """
-    Perform one FARGO step.
-    
-    This is the main entry point for the FARGO algorithm.
-    
+    Perform FARGO residual computation (NO shift yet).
+
+    This is the first part of the FARGO algorithm.
+    The shift happens AFTER transport in FARGO3D.
+
+    Translated from algogas.c Transport() and compute_residual.c.
+
+    FARGO3D FARGO algorithm (from compute_residual.c and transport.c):
+    1. Compute azimuthal average of velocity (vx_med) from vx_temp
+    2. Compute residual velocity: vx_residual = vx_temp - vx_med
+       (FARGO3D: vxr[ll] = vx[ll] - vxmed[ll2D])
+    3. Compute nshift and fractional residual velocity
+    4. Set vx = vx_residual (variable residual for advection)
+       Set vx_temp = fractional residual (fixed residual for second advection)
+    5. Store nshift for later shift (after advection)
+
+    NOTE: The shift (AdvectSHIFT) happens AFTER advection in transport.c.
+    This function only computes the residual velocities and nshift.
+
+    IMPORTANT: This function should use vx_temp (updated velocity after Sources)
+    for computing the FARGO shift, aligned with FARGO3D's algogas.c Transport()
+    which calls ComputeVmed(Vx_temp).
+
     Args:
         fluid: Fluid object
         grid: Grid object
         dt: Time step
-        omega_frame: Frame rotation rate
+        omega_frame: Frame rotation rate (unused in residual computation)
+        isothermal: Whether simulation is isothermal (unused here, used in shift)
     """
-    # Step 1: Compute azimuthal average of velocity
-    vx_med = compute_vmed(fluid.vx.data, grid)
-    
+    # Step 1: Compute azimuthal average of UPDATED velocity (vx_temp)
+    # This matches FARGO3D: ComputeVmed(Vx_temp) in Transport function
+    vx_med = compute_vmed(fluid.vx_temp.data, grid)
+
     # Store in fluid's 2D field
     if HAS_TORCH and isinstance(vx_med, torch.Tensor):
         fluid.vx_med.data = vx_med
     else:
         np.copyto(fluid.vx_med.data, vx_med)
-    
-    # Step 2: Compute residual velocity
-    vx_residual = compute_residual_velocity(fluid.vx.data, vx_med, grid)
-    
-    # Step 3: Advect with residual velocity (standard advection)
-    # This is handled by the transport module
-    
-    # Step 4: Shift by mean velocity
-    nshift = compute_nshift(vx_med, dt, grid)
+
+    # Step 2: Compute nshift and fractional residual velocity
+    # FARGO3D compute_residual.c does both in one pass
+    nshift, vx_frac = compute_nshift_and_residual(vx_med, dt, grid)
+
+    # Store nshift for later shift (after advection)
+    if HAS_TORCH and isinstance(nshift, torch.Tensor):
+        fluid.nshift = nshift
+    else:
+        fluid.nshift = nshift
+
+    # Step 3: Compute residual velocity and store in vx
+    # FARGO3D compute_residual.c line 72: vxr[ll] = vx[ll] - vxmed[ll2D]
+    # vx becomes the variable residual velocity (will be advected)
+    if HAS_TORCH and isinstance(fluid.vx_temp.data, torch.Tensor):
+        # vx = vx_temp - vx_med (broadcast vx_med to 3D)
+        vx_residual = fluid.vx_temp.data - vx_med.view(1, vx_med.shape[0], vx_med.shape[1])
+        fluid.vx.data.copy_(vx_residual)
+        # vx_temp = fractional residual (for second advection pass in FARGO3D)
+        fluid.vx_temp.data.copy_(vx_frac)
+    else:
+        vx_residual = fluid.vx_temp.data - vx_med[np.newaxis, :, :]
+        np.copyto(fluid.vx.data, vx_residual)
+        np.copyto(fluid.vx_temp.data, vx_frac)
+
+
+def fargo_shift(fluid: 'Fluid', grid: 'Grid', isothermal: bool = True):
+    """
+    Perform FARGO shift after advection.
+
+    This is the second part of the FARGO algorithm.
+    Called AFTER transport advection.
+
+    Translated from transport.c lines 145-158.
+
+    Args:
+        fluid: Fluid object
+        grid: Grid object
+        isothermal: Whether simulation is isothermal (default True). If True,
+                    energy field (sound speed) is NOT shifted.
+    """
+    if not hasattr(fluid, 'nshift') or fluid.nshift is None:
+        return
+
+    nshift = fluid.nshift
+
+    # Shift all fields by nshift
+    # FARGO3D transport.c lines 145-158: shift density, momenta, and energy (adiabatic only)
     advect_shift(fluid.density.data, nshift, grid)
     advect_shift(fluid.vx.data, nshift, grid)
     advect_shift(fluid.vy.data, nshift, grid)
     advect_shift(fluid.vz.data, nshift, grid)
-    
-    if fluid.energy is not None:
+
+    # CRITICAL: Only shift energy for ADIABATIC simulations!
+    # For isothermal, energy field stores sound speed (cs) which is fixed in space.
+    # See FARGO3D transport.c lines 155-158: AdvectSHIFT(Energy, Nshift) is inside #ifdef ADIABATIC
+    if fluid.energy is not None and not isothermal:
         advect_shift(fluid.energy.data, nshift, grid)
+
+    # Clear nshift
+    fluid.nshift = None
 
 
 def compute_vmed(
@@ -220,16 +287,158 @@ def compute_residual_velocity(
 ) -> np.ndarray:
     """
     Compute residual velocity (deviation from mean).
-    
+
     Args:
         vx: Total X velocity
         vx_med: Azimuthal average
         grid: Grid object
-    
+
     Returns:
         Residual velocity
     """
     return change_frame(vx, vx_med, -1, grid)
+
+
+def compute_nshift_and_residual(
+    vx_med: np.ndarray,
+    dt: float,
+    grid: 'Grid',
+) -> tuple:
+    """
+    Compute nshift and fractional residual velocity.
+
+    Translated from compute_residual.c lines 67-73.
+
+    FARGO3D computes both the integer shift and the fractional residual:
+    - ntilde = vxmed * dt / zone_size_x
+    - nround = floor(ntilde + 0.5)  -- rounds to nearest integer
+    - nshift = (int)nround
+    - vx_frac = (ntilde - nround) * zone_size_x / dt
+
+    The fractional residual is used for the subsequent transport step.
+
+    Args:
+        vx_med: Azimuthal average of velocity (2D: ny x nz)
+        dt: Time step
+        grid: Grid object
+
+    Returns:
+        Tuple of (nshift array [ny, nz], vx_frac 3D array [nx, ny, nz])
+    """
+    ny, nz = vx_med.shape
+    nx = grid.nx
+
+    if HAS_TORCH and isinstance(vx_med, torch.Tensor):
+        return _compute_nshift_and_residual_gpu(vx_med, dt, grid, nx, ny, nz)
+    else:
+        return _compute_nshift_and_residual_cpu(vx_med, dt, grid, nx, ny, nz)
+
+
+def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny: int, nz: int):
+    """
+    Fully vectorized GPU implementation using PyTorch.
+
+    Optimizations:
+    - Pre-compute zone_size_x as a 2D tensor (broadcast)
+    - Use torch operations for rounding
+    - Broadcast vx_frac from 2D to 3D in single operation
+    - No Python loops over grid dimensions
+    """
+    device = vx_med.device
+    dtype = vx_med.dtype
+
+    # Get base dx (uniform in azimuthal direction)
+    dx = grid.dx[0]
+
+    # Get ghost cell counts (default to 0 if not present)
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nzgh', 0) if hasattr(grid, 'nzgh') else getattr(grid, 'nghz', 0)
+
+    # Extract active cell coordinates (excluding ghost cells)
+    # vx_med has shape [ny, nz] - only active cells
+    # grid.ymed/zmed include ghost cells, so we need to slice
+    ymed_active = grid.ymed[nghy:nghy + ny] if len(grid.ymed) > ny else grid.ymed
+    zmed_active = grid.zmed[nghz:nghz + nz] if len(grid.zmed) > nz else grid.zmed
+
+    # Build zone_size_x as a 2D tensor [ny, nz]
+    if grid.coordsys.name == "SPHERICAL":
+        # zone_size_x = dx * r * sin(theta)
+        r = torch.tensor(ymed_active, device=device, dtype=dtype).view(-1, 1)  # [ny, 1]
+        theta = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, -1)  # [1, nz]
+        zone_size_x = dx * r * torch.sin(theta)  # [ny, nz] via broadcast
+    elif grid.coordsys.name == "CYLINDRICAL":
+        # zone_size_x = dx * r
+        r = torch.tensor(ymed_active, device=device, dtype=dtype).view(-1, 1)  # [ny, 1]
+        zone_size_x = dx * r  # [ny, 1] broadcast to [ny, nz]
+    else:
+        # Cartesian: zone_size_x = dx (scalar, broadcast everywhere)
+        zone_size_x = dx
+
+    # Compute ntilde = vx_med * dt / zone_size_x
+    # vx_med: [ny, nz], zone_size_x: [ny, nz] or scalar
+    ntilde = vx_med * dt / zone_size_x  # [ny, nz]
+
+    # Compute nround = floor(ntilde + 0.5) -- round to nearest integer
+    nround = torch.floor(ntilde + 0.5)  # [ny, nz]
+
+    # nshift as int32
+    nshift = nround.to(torch.int32)  # [ny, nz]
+
+    # Compute fractional residual velocity
+    # vx_frac_val = (ntilde - nround) * zone_size_x / dt  [ny, nz]
+    vx_frac_val = (ntilde - nround) * zone_size_x / dt
+
+    # Broadcast vx_frac from [ny, nz] to [nx, ny, nz]
+    # Use expand which creates a view (no memory copy)
+    vx_frac = vx_frac_val.view(1, ny, nz).expand(nx, -1, -1).clone()
+
+    return nshift, vx_frac
+
+
+def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny: int, nz: int):
+    """
+    NumPy CPU implementation with vectorization where possible.
+    """
+    dtype = vx_med.dtype
+
+    # Get base dx
+    dx = grid.dx[0]
+
+    # Get ghost cell counts (default to 0 if not present)
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nzgh', 0) if hasattr(grid, 'nzgh') else getattr(grid, 'nghz', 0)
+
+    # Extract active cell coordinates (excluding ghost cells)
+    ymed_active = grid.ymed[nghy:nghy + ny] if len(grid.ymed) > ny else grid.ymed
+    zmed_active = grid.zmed[nghz:nghz + nz] if len(grid.zmed) > nz else grid.zmed
+
+    # Build zone_size_x as a 2D array
+    if grid.coordsys.name == "SPHERICAL":
+        r = ymed_active.reshape(-1, 1)  # [ny, 1]
+        theta = zmed_active.reshape(1, -1)  # [1, nz]
+        zone_size_x = dx * r * np.sin(theta)  # [ny, nz]
+    elif grid.coordsys.name == "CYLINDRICAL":
+        r = ymed_active.reshape(-1, 1)  # [ny, 1]
+        zone_size_x = dx * r  # [ny, 1]
+    else:
+        zone_size_x = dx
+
+    # Compute ntilde = vx_med * dt / zone_size_x
+    ntilde = vx_med * dt / zone_size_x
+
+    # Compute nround = floor(ntilde + 0.5)
+    nround = np.floor(ntilde + 0.5)
+
+    # nshift as int32
+    nshift = nround.astype(np.int32)
+
+    # Compute fractional residual velocity
+    vx_frac_val = (ntilde - nround) * zone_size_x / dt
+
+    # Broadcast to 3D: [nx, ny, nz]
+    vx_frac = np.broadcast_to(vx_frac_val[np.newaxis, :, :], (nx, ny, nz)).copy()
+
+    return nshift, vx_frac
 
 
 def compute_nshift(
@@ -239,41 +448,60 @@ def compute_nshift(
 ) -> np.ndarray:
     """
     Compute number of cells to shift.
-    
-    The shift amount is determined by the mean velocity and time step:
-    nshift = vx_med * dt / dx
-    
+
+    Translated from compute_residual.c lines 67-71.
+
+    FARGO3D uses rounding to nearest integer (not truncation):
+    - ntilde = vxmed * dt / zone_size_x
+    - nround = floor(ntilde + 0.5)  -- rounds to nearest integer
+    - nshift = (int)nround
+
+    zone_size_x depends on coordinate system:
+    - Cartesian: dx
+    - Cylindrical: dx * r
+    - Spherical: dx * r * sin(theta)
+
     Args:
         vx_med: Azimuthal average of velocity (2D)
         dt: Time step
         grid: Grid object
-    
+
     Returns:
         Integer array of shift amounts
     """
     ny, nz = vx_med.shape
-    
+
     if HAS_TORCH and isinstance(vx_med, torch.Tensor):
         nshift = torch.zeros((ny, nz), dtype=torch.int32, device=vx_med.device)
     else:
         nshift = np.zeros((ny, nz), dtype=np.int32)
-    
-    # Compute shift for each (j, k)
+
+    # Get base dx (uniform in azimuthal direction)
     dx = grid.dx[0]  # Assuming uniform spacing in X
-    
+
     for j in range(ny):
-        # Account for radial dependence in cylindrical/spherical
-        if hasattr(grid, 'ymed'):
-            r = grid.ymed[j]
-            dx_physical = dx * r
-        else:
-            dx_physical = dx
-        
         for k in range(nz):
-            # Number of cells to shift
-            shift = int(vx_med[j, k] * dt / dx_physical)
-            nshift[j, k] = shift
-    
+            # Compute zone_size_x based on coordinate system
+            if grid.coordsys.name == "SPHERICAL":
+                # zone_size_x = dx * r * sin(theta)
+                r = grid.ymed[j]
+                theta = grid.zmed[k]
+                zone_size_x = dx * r * np.sin(theta)
+            elif grid.coordsys.name == "CYLINDRICAL":
+                # zone_size_x = dx * r
+                r = grid.ymed[j]
+                zone_size_x = dx * r
+            else:
+                # Cartesian: zone_size_x = dx
+                zone_size_x = dx
+
+            # FARGO3D: ntilde = vxmed * dt / zone_size_x
+            ntilde = vx_med[j, k] * dt / zone_size_x
+            # FARGO3D: nround = floor(ntilde + 0.5) -- round to nearest integer
+            # This is different from int() which truncates towards zero
+            nround = np.floor(ntilde + 0.5)
+            nshift[j, k] = int(nround)
+
     return nshift
 
 
@@ -311,21 +539,33 @@ def _advect_shift_numpy(
     ny: int,
     nz: int,
 ):
-    """NumPy implementation of shift advection."""
+    """NumPy implementation of shift advection.
+
+    FARGO3D logic (advect_shift.c line 50-54):
+    - itarget = i - nshift
+    - aux[ll] = f[ltarget] where ltarget = ll - nshift
+    - This means: value at position (i - nshift) goes to position i
+    - If nshift > 0: material moves in +X direction (from lower to higher index)
+
+    NumPy np.roll(arr, shift):
+    - np.roll(arr, 1): elements move to the right (higher indices)
+    - This matches FARGO3D: value from lower index moves to higher index
+
+    So we use np.roll(field, shift) (positive shift, NOT -shift!)
+    """
     # Create a copy for the shifted field
     field_new = field.copy()
-    
+
     for j in range(ny):
         for k in range(nz):
             shift = nshift[j, k]
-            
+
             # Shift by rolling (periodic in X)
             if shift != 0:
-                # Python roll: positive shift moves elements to the right
-                # We want: if vx_med > 0, material moves in +X direction
-                # So we roll by -shift
-                field_new[:, j, k] = np.roll(field[:, j, k], -shift)
-    
+                # FARGO3D: aux[ll] = f[ll - nshift] means shift to right for positive nshift
+                # NumPy: np.roll(arr, nshift) shifts elements to the right
+                field_new[:, j, k] = np.roll(field[:, j, k], shift)
+
     # Copy back
     np.copyto(field, field_new)
 
@@ -337,17 +577,44 @@ def _advect_shift_torch(
     ny: int,
     nz: int,
 ):
-    """PyTorch implementation of shift advection."""
-    field_new = field.clone()
-    
-    for j in range(ny):
-        for k in range(nz):
-            shift = nshift[j, k].item()
-            
-            if shift != 0:
-                field_new[:, j, k] = torch.roll(field[:, j, k], -shift)
-    
-    field.copy_(field_new)
+    """Optimized PyTorch implementation of shift advection for GPU.
+
+    FARGO3D logic (advect_shift.c line 50-54):
+    - itarget = i - nshift
+    - aux[ll] = f[ltarget] where ltarget = ll - nshift
+    - This means: value at position (i - nshift) goes to position i
+    - If nshift > 0: material moves in +X direction (from lower to higher index)
+
+    torch.roll(arr, shifts):
+    - torch.roll(arr, 1): elements move to the right (higher indices)
+    - This matches FARGO3D: value from lower index moves to higher index
+
+    So we use torch.roll(field, shift) (positive shift, NOT -shift!)
+
+    GPU Optimization:
+    - Vectorized using torch.gather instead of Python loops
+    - Avoids .item() calls that cause GPU→CPU synchronization
+    - Single kernel launch instead of ny*nz individual rolls
+    """
+    if nx == 0 or ny == 0 or nz == 0:
+        return
+
+    # Early exit if no shifts needed
+    if torch.all(nshift == 0):
+        return
+
+    # Create base indices for x dimension: shape [nx, 1, 1]
+    i_idx = torch.arange(nx, device=field.device, dtype=torch.long).view(-1, 1, 1)
+
+    # Compute source indices for gathering:
+    # src_idx[i, j, k] = (i - nshift[j, k]) % nx
+    # nshift broadcasts from [ny, nz] to [nx, ny, nz]
+    # This is equivalent to torch.roll for each slice but fully vectorized
+    src_idx = (i_idx - nshift.long()) % nx
+
+    # Gather from field along x dimension, then copy back in-place
+    # torch.gather creates a new tensor, so in-place copy is safe
+    field.copy_(torch.gather(field, 0, src_idx))
 
 
 @jit(nopython=True, parallel=True)
@@ -360,24 +627,24 @@ def advect_shift_kernel(
 ):
     """
     JIT-compiled kernel for shift advection.
+
+    FARGO3D logic: aux[ll] = f[ll - nshift]
+    - output[i] = input[i - nshift]
+    - Positive nshift: material moves RIGHT (to higher indices)
+    - Negative nshift: material moves LEFT (to lower indices)
     """
     field_new = field.copy()
-    
+
     for j in prange(ny):
         for k in range(nz):
             shift = nshift[j, k]
-            
-            if shift > 0:
-                # Shift right (positive velocity)
+
+            if shift != 0:
                 for i in range(nx):
-                    i_src = (i + shift) % nx
+                    # FARGO3D: output[i] = input[i - nshift]
+                    i_src = (i - shift) % nx
                     field_new[i, j, k] = field[i_src, j, k]
-            elif shift < 0:
-                # Shift left (negative velocity)
-                for i in range(nx):
-                    i_src = (i + shift + nx) % nx
-                    field_new[i, j, k] = field[i_src, j, k]
-    
+
     # Copy back
     for i in prange(nx):
         for j in range(ny):

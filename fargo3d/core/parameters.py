@@ -104,8 +104,12 @@ class Parameters:
         
         # Boundary parameters
         "BOUNDARYCONDITION": ParamDefinition("BOUNDARYCONDITION", STRING, "periodic", False, "Boundary condition type"),
-        "INNERBOUNDARY": ParamDefinition("INNERBOUNDARY", STRING, "open", False, "Inner boundary type"),
-        "OUTERBOUNDARY": ParamDefinition("OUTERBOUNDARY", STRING, "open", False, "Outer boundary type"),
+        "INNERBOUNDARY": ParamDefinition("INNERBOUNDARY", STRING, "open", False, "Inner boundary type (radial)"),
+        "OUTERBOUNDARY": ParamDefinition("OUTERBOUNDARY", STRING, "open", False, "Outer boundary type (radial)"),
+        "ZMINBOUNDARY": ParamDefinition("ZMINBOUNDARY", STRING, "periodic", False, "Lower Z boundary type (vertical/colatitude)"),
+        "ZMAXBOUNDARY": ParamDefinition("ZMAXBOUNDARY", STRING, "periodic", False, "Upper Z boundary type (vertical/colatitude)"),
+        "NGHY": ParamDefinition("NGHY", INT, 3, False, "Number of ghost cells in Y"),
+        "NGHZ": ParamDefinition("NGHZ", INT, 3, False, "Number of ghost cells in Z"),
         
         # CFL parameters
         "CFL": ParamDefinition("CFL", REAL, 0.5, False, "CFL safety factor"),

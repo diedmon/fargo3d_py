@@ -65,18 +65,26 @@ class BoundaryConditions:
     def __init__(self, grid: 'Grid', params: dict):
         """
         Initialize boundary conditions.
-        
+
         Args:
             grid: Grid object
             params: Simulation parameters
         """
         self.grid = grid
         self.params = params
-        
-        # Get boundary types from parameters
+
+        # Get Y boundary types from parameters (radial in spherical/cylindrical)
         self.inner_boundary = params.get('INNERBOUNDARY', 'open')
         self.outer_boundary = params.get('OUTERBOUNDARY', 'open')
-        
+
+        # Get Z boundary types from parameters (vertical/colatitude)
+        self.zmin_boundary = params.get('ZMINBOUNDARY', 'periodic')
+        self.zmax_boundary = params.get('ZMAXBOUNDARY', 'periodic')
+
+        # Number of ghost cells
+        self.nghy = params.get('NGHY', 3)
+        self.nghz = params.get('NGHZ', 3)
+
         # Boundary indices
         self.bounl = 0  # Left boundary
         self.bounr = grid.ny - 1  # Right boundary
@@ -117,9 +125,17 @@ class BoundaryConditions:
             apply_reflecting_y(field.data, self.grid, inner=False)
     
     def _apply_z_boundary(self, field: 'Field'):
-        """Apply Z boundary conditions."""
-        # Typically reflecting or periodic
-        pass
+        """Apply Z boundary conditions (vertical/colatitude)."""
+        # ZMIN boundary
+        if self.zmin_boundary == 'reflecting':
+            apply_reflecting_z(field.data, self.grid, lower=True, nghost=self.nghz)
+        elif self.zmin_boundary == 'open':
+            apply_open_z(field.data, self.grid, lower=True, nghost=self.nghz)
+        # ZMAX boundary
+        if self.zmax_boundary == 'reflecting':
+            apply_reflecting_z(field.data, self.grid, lower=False, nghost=self.nghz)
+        elif self.zmax_boundary == 'open':
+            apply_open_z(field.data, self.grid, lower=False, nghost=self.nghz)
 
 
 def apply_periodic_x(field: np.ndarray, grid: 'Grid'):
@@ -227,6 +243,95 @@ def apply_reflecting_y(
                 for i in range(nx):
                     for k in range(nz):
                         field[i, j, k] = field[i, j_src, k]
+
+
+def apply_open_z(
+    field: np.ndarray,
+    grid: 'Grid',
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply open (outflow) boundary conditions in Z direction.
+
+    Open boundaries allow material to flow out of the domain.
+
+    Args:
+        field: 3D field array
+        grid: Grid object
+        lower: True for lower boundary (ZMIN), False for upper (ZMAX)
+        nghost: Number of ghost cells
+    """
+    nx, ny, nz = field.shape
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # GPU implementation
+        if lower:
+            # Lower boundary: copy from first active cell
+            source = field[:, :, nghost].unsqueeze(2)  # Shape: (nx, ny, 1)
+            field[:, :, :nghost] = source.expand(nx, ny, nghost)
+        else:
+            # Upper boundary: copy from last active cell
+            source = field[:, :, nz - nghost - 1].unsqueeze(2)
+            field[:, :, nz - nghost:] = source.expand(nx, ny, nghost)
+    else:
+        # CPU implementation
+        if lower:
+            for k in range(nghost):
+                for i in range(nx):
+                    for j in range(ny):
+                        field[i, j, k] = field[i, j, nghost]
+        else:
+            for k in range(nz - nghost, nz):
+                for i in range(nx):
+                    for j in range(ny):
+                        field[i, j, k] = field[i, j, nz - nghost - 1]
+
+
+def apply_reflecting_z(
+    field: np.ndarray,
+    grid: 'Grid',
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply reflecting boundary conditions in Z direction.
+
+    Reflecting boundaries bounce material back into the domain.
+    Used for half-disk simulations at the equator.
+
+    Args:
+        field: 3D field array
+        grid: Grid object
+        lower: True for lower boundary (ZMIN), False for upper (ZMAX)
+        nghost: Number of ghost cells
+    """
+    nx, ny, nz = field.shape
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # GPU implementation
+        if lower:
+            for k in range(nghost):
+                k_src = 2 * nghost - 1 - k
+                field[:, :, k] = field[:, :, k_src]
+        else:
+            for k in range(nz - nghost, nz):
+                k_src = 2 * (nz - nghost - 1) - k
+                field[:, :, k] = field[:, :, k_src]
+    else:
+        # CPU implementation
+        if lower:
+            for k in range(nghost):
+                k_src = 2 * nghost - 1 - k
+                for i in range(nx):
+                    for j in range(ny):
+                        field[i, j, k] = field[i, j, k_src]
+        else:
+            for k in range(nz - nghost, nz):
+                k_src = 2 * (nz - nghost - 1) - k
+                for i in range(nx):
+                    for j in range(ny):
+                        field[i, j, k] = field[i, j, k_src]
 
 
 def apply_shearing_periodic(

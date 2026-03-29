@@ -56,31 +56,51 @@ class Sources:
     def __call__(self, fluid: 'Fluid', dt: float):
         """
         Compute all source terms for a fluid.
-        
+
         Args:
             fluid: Fluid object
             dt: Time step
         """
-        # Compute pressure
-        if not self.isothermal and fluid.energy is not None:
-            self._compute_pressure(fluid)
-        
+        # Compute pressure (for ALL equation of state types, including isothermal)
+        # In FARGO3D, pressure is computed for isothermal as P = rho * cs^2
+        # where cs is stored in the Energy field
+        self._compute_pressure(fluid)
+
         # Substep 1: Momentum source terms
         self._substep1(fluid, dt)
-        
+
         # Substep 2: Velocity update
         self._substep2(fluid, dt)
-        
-        # Substep 3: Energy update (adiabatic)
+
+        # Substep 3: Energy update (adiabatic only)
         if not self.isothermal and fluid.energy is not None:
             self._substep3(fluid, dt)
     
     def _compute_pressure(self, fluid: 'Fluid'):
-        """Compute pressure field."""
-        from .pressure import compute_pressure_adi
-        
-        pressure = compute_pressure_adi(fluid.energy.data, self.gamma)
-        fluid.pressure = pressure
+        """Compute pressure field for any equation of state."""
+        if self.isothermal:
+            # Isothermal: P = rho * cs^2
+            # In FARGO3D, Energy field stores the sound speed cs
+            from .pressure import compute_pressure_iso
+
+            if fluid.energy is not None:
+                # Use energy field as sound speed (FARGO3D convention)
+                pressure = compute_pressure_iso(fluid.density.data, fluid.energy.data)
+            else:
+                # Fallback to constant sound speed from aspect ratio
+                # cs = aspect_ratio * sqrt(G*MSTAR/r) but this needs grid info
+                # Use a default value or compute from parameters
+                aspect_ratio = self.params.get('ASPECTRATIO', 0.05)
+                # This is a simplified fallback - proper initialization should set energy field
+                pressure = compute_pressure_iso(fluid.density.data, aspect_ratio)
+            fluid.pressure = pressure
+        else:
+            # Adiabatic: P = (gamma - 1) * e
+            from .pressure import compute_pressure_adi
+
+            if fluid.energy is not None:
+                pressure = compute_pressure_adi(fluid.energy.data, self.gamma)
+                fluid.pressure = pressure
     
     def _substep1(self, fluid: 'Fluid', dt: float):
         """
