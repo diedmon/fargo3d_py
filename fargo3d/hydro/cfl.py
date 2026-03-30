@@ -6,12 +6,18 @@ Translated from: cfl.c, cfl_b.c, cfl_fluids_min.c
 This module handles the CFL (Courant-Friedrichs-Lewy) condition for
 determining the time step in hydrodynamic simulations.
 
-All operations use PyTorch for GPU acceleration.
+All operations use PyTorch for GPU acceleration when available.
 """
 
-import torch
 import numpy as np
 from typing import Optional, List
+
+# Try to import torch for GPU support
+try:
+    import torch
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
 
 # Import compute_vmed for FARGO CFL
 from ..fargo.algorithm import compute_vmed
@@ -74,6 +80,29 @@ def compute_cfl(
     Returns:
         Time step satisfying CFL condition
     """
+    # Get ghost cell counts for proper indexing
+    nghx = grid.nghx if hasattr(grid, 'nghx') else 0
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+    
+    # Extract ACTIVE cells only (exclude ghost cells)
+    # Field shape is (nx + 2*nghx, ny + 2*nghy, nz + 2*nghz)
+    # Active cells are in range [nghx:nx+nghx, nghy:ny+nghy, nghz:nz+nghz]
+    # Check if fields have ghost cells (shape larger than active grid)
+    has_ghost_cells = (density.shape[1] > grid.ny) or (density.shape[2] > grid.nz)
+    
+    if has_ghost_cells:
+        # Fields have ghost cells - extract active cells
+        density = density[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        vx = vx[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        vy = vy[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        vz = vz[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        if energy is not None:
+            energy = energy[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        if vx_med is not None and (vx_med.shape[0] > grid.ny or vx_med.shape[1] > grid.nz):
+            # vx_med is 2D (ny, nz) - slice it too
+            vx_med = vx_med[nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+    
     # Convert to tensors if needed
     if not torch.is_tensor(density):
         density = torch.tensor(density, dtype=torch.float32)

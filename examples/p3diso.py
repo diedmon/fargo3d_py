@@ -146,63 +146,8 @@ class HDF5Simulation(Simulation):
         h5_file = self._write_h5_file(output_number)
         print(f"  Written: {h5_file}")
 
-    def run(self):
-        """
-        Run simulation with HDF5 output.
-        """
-        # Write initial state (output 0)
-        print(f"Writing initial output...")
-        self.write_outputs(0)
-
-        # Get simulation parameters
-        ntot = self.params.get("NTOT", 100)
-        ninterm = self.params.get("NINTERM", 10)
-        dt = self.params.get("DT", 0.01)
-
-        start_step = 1
-        if self.resume_from is not None:
-            self.load_state(self.resume_from)
-            start_step = self.time_info.timestep + 1
-            print(f"Resuming from {self.resume_from} at step {self.time_info.timestep}")
-
-        print(f"Starting simulation: {self.setup_name}")
-        print(f"Grid: nx={self.grid.nx}, ny={self.grid.ny}, nz={self.grid.nz}")
-        print(f"Total steps: {ntot}")
-        print(f"Output directory: {self.h5_output_dir}")
-
-        for i in range(start_step, ntot + 1):
-            self.time_info.timestep = i
-
-            dtemp = 0.0
-            while dtemp < dt:
-                if not self.params.get("STANDARD", False):
-                    for fluid in self.fluids:
-                        fluid.vx_med.data = self._compute_vmed(fluid.vx.data)
-
-                step_dt = self.compute_cfl()
-
-                if dtemp + step_dt > dt:
-                    step_dt = dt - dtemp
-
-                self.sources(step_dt)
-                self.transport(step_dt)
-
-                dtemp += step_dt
-                self.time_info.physical_time += step_dt
-                self.time_info.dt = step_dt
-
-            if i % ninterm == 0:
-                output_num = i // ninterm
-                print(f"Output {output_num} at t = {self.time_info.physical_time:.4f}")
-                self.write_outputs(output_num)
-
-        print("Simulation complete!")
-        print(f"Output files in: {self.h5_output_dir}")
-
-    def _compute_vmed(self, vx_data):
-        """Compute azimuthal mean velocity."""
-        from fargo3d.fargo.algorithm import compute_vmed
-        return compute_vmed(vx_data, self.grid)
+    # Use parent class's run() method which has correct FARGO transport logic
+    # The parent Simulation.run() calls self.write_outputs() which we override above
 
 
 def create_p3diso_param_file(filename: str):
@@ -337,14 +282,23 @@ def init_p3diso_conditions(sim: Simulation):
     nx = grid.nx
     ny = grid.ny
     nz = grid.nz
+    
+    # Get ghost cell counts
+    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
 
-    # Create coordinate arrays
+    # Initialize energy field for isothermal simulation
+    # FARGO3D stores sound speed in the energy field for isothermal runs
+    for fluid in sim.fluids:
+        fluid.init_energy_field()
+
+    # Create coordinate arrays - use ACTIVE cells only (exclude ghost cells)
     if use_gpu:
-        ymed = torch.tensor(grid.ymed, device=device, dtype=torch.float64)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=torch.float64)
+        ymed = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=torch.float32)
+        zmed = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=torch.float32)
     else:
-        ymed = grid.ymed
-        zmed = grid.zmed
+        ymed = grid.ymed[nghy:nghy + ny]
+        zmed = grid.zmed[nghz:nghz + nz]
 
     # Pre-compute constants
     xi = sigma_slope + 1.0 + flaring_index
@@ -367,15 +321,18 @@ def init_p3diso_conditions(sim: Simulation):
         # Keplerian angular velocity
         omega_k = torch.sqrt(G * MSTAR / (r * r * r))
 
-        # Azimuthal velocity (Keplerian with pressure support)
-        v_phi = r * sin_theta * omega_k
+        # Azimuthal velocity (Keplerian) - WITHOUT sin(theta) factor!
+        # FARGO3D: v1[l] = omega*r = sqrt(GM/r)
+        v_phi = r * omega_k
 
         # Pressure support correction
-        pressure_term = torch.pow(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
+        # FARGO3D: v1[l] *= sqrt(pow(sin(Zmed(k)),-2.*FLARINGINDEX)-(beta+xi)*h*h)
+        pressure_term = torch.pow(torch.clamp(sin_theta, min=1e-10), -2.0 * flaring_index) - (beta + xi) * h * h
         pressure_term = torch.clamp(pressure_term, min=0)
         v_phi = v_phi * torch.sqrt(pressure_term + 1e-30)
 
         # Subtract frame rotation
+        # FARGO3D: v1[l] -= OMEGAFRAME*r*sin(Zmed(k))
         v_phi = v_phi - omega_frame * r * sin_theta
 
         # Density profile
@@ -394,22 +351,32 @@ def init_p3diso_conditions(sim: Simulation):
             rho = rho_base * torch.pow(r / R0, -xi)
             rho = rho * torch.pow(torch.clamp(sin_theta, min=1e-10), -beta - xi + 1.0 / (h * h + 1e-30))
 
-        # Floor density
-        rho = torch.clamp(rho, min=1e-10)
+        # Floor density (FARGO3D floor.c uses 1e-11)
+        rho = torch.clamp(rho, min=1e-11)
 
         # Sound speed
         cs = h * torch.sqrt(G * MSTAR / r)
 
-        # Now expand to 3D and assign
+        # Now expand to 3D and assign to ACTIVE cells only (ghost cells at boundaries)
+        # Active cells are in range [nghx:nx+nghx, nghy:ny+nghy, nghz:nz+nghz]
+        nghx = fluid.density.nghx
+        nghy = fluid.density.nghy
+        nghz = fluid.density.nghz
+        
         for i in range(nx):
-            fluid.density.data[i, :, :] = rho
-            fluid.vx.data[i, :, :] = v_phi
-            fluid.vy.data[i, :, :] = 0.0
-            fluid.vz.data[i, :, :] = 0.0
+            fluid.density.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = rho
+            fluid.vx.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = v_phi
+            fluid.vy.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = 0.0
+            fluid.vz.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = 0.0
             if fluid.energy is not None:
-                fluid.energy.data[i, :, :] = cs
+                fluid.energy.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = cs
     else:
         # CPU path with NumPy
+        # Get ghost cell counts
+        nghx = fluid.density.nghx
+        nghy = fluid.density.nghy
+        nghz = fluid.density.nghz
+        
         for k in range(nz):
             theta = zmed[k]  # Colatitude
             sin_theta = np.sin(theta)
@@ -433,21 +400,25 @@ def init_p3diso_conditions(sim: Simulation):
 
                 for i in range(nx):
                     # Set radial and vertical velocities to zero
-                    fluid.vy.data[i, j, k] = 0.0
-                    fluid.vz.data[i, j, k] = 0.0
+                    # Use ghost cell offset for indices
+                    fluid.vy.data[i + nghx, j + nghy, k + nghz] = 0.0
+                    fluid.vz.data[i + nghx, j + nghy, k + nghz] = 0.0
 
-                    # Azimuthal velocity (Keplerian)
-                    v_phi = r * sin_theta * omega_k
+                    # Azimuthal velocity (Keplerian) - WITHOUT sin(theta) factor!
+                    # FARGO3D: v1[l] = omega*r = sqrt(GM/r)
+                    v_phi = r * omega_k
 
-                    # Pressure support correction with safeguard
+                    # Pressure support correction
+                    # FARGO3D: v1[l] *= sqrt(pow(sin(Zmed(k)),-2.*FLARINGINDEX)-(beta+xi)*h*h)
                     pressure_term = np.power(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
                     if pressure_term > 0:
                         v_phi *= np.sqrt(pressure_term)
 
                     # Subtract frame rotation
+                    # FARGO3D: v1[l] -= OMEGAFRAME*r*sin(Zmed(k))
                     v_phi -= omega_frame * r * sin_theta
 
-                    fluid.vx.data[i, j, k] = v_phi
+                    fluid.vx.data[i + nghx, j + nghy, k + nghz] = v_phi
 
                     # Density profile
                     if flaring_index != 0.0:
@@ -467,17 +438,22 @@ def init_p3diso_conditions(sim: Simulation):
                         if sin_theta > 0 and h > 0:
                             rho *= np.power(sin_theta, -beta - xi + 1.0 / (h * h))
 
-                    # Ensure density is valid
+                    # Ensure density is valid (FARGO3D floor.c uses 1e-11)
                     if np.isnan(rho) or np.isinf(rho) or rho <= 0:
-                        rho = 1e-10
+                        rho = 1e-11
 
-                    fluid.density.data[i, j, k] = rho
+                    fluid.density.data[i + nghx, j + nghy, k + nghz] = rho
 
                     # Isothermal equation of state
                     cs = h * np.sqrt(G * MSTAR / r)
 
                     if fluid.energy is not None:
-                        fluid.energy.data[i, j, k] = cs
+                        fluid.energy.data[i + nghx, j + nghy, k + nghz] = cs
+
+    # IMPORTANT: Copy velocities to temp fields after initialization
+    # The FARGO algorithm uses vx_temp for the updated velocity after Sources
+    for fluid in sim.fluids:
+        fluid.copy_velocities_to_temp()
 
     print("  P3DISO disk initialized successfully!")
 

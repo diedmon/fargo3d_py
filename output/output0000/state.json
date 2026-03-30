@@ -1,0 +1,7 @@
+{
+  "timestep": 0,
+  "physical_time": 0.0,
+  "dt": 0.0,
+  "setup_name": "test",
+  "nfluids": 1
+}

@@ -56,12 +56,12 @@ class Field:
         
         Args:
             name: Field name
-            nx: Number of cells in X direction
-            ny: Number of cells in Y direction
-            nz: Number of cells in Z direction
+            nx: Number of cells in X direction (ACTIVE cells, not including ghost)
+            ny: Number of cells in Y direction (ACTIVE cells, not including ghost)
+            nz: Number of cells in Z direction (ACTIVE cells, not including ghost)
             dtype: Data type (np.float32 or np.float64)
             data: Pre-existing data array (optional)
-            grid: Reference to Grid object (optional)
+            grid: Reference to Grid object (optional, used to get ghost cell counts)
             use_gpu: Whether to use GPU (PyTorch)
         """
         self.name = name
@@ -74,6 +74,21 @@ class Field:
         self.fresh = False
         self.owner = self  # Self-owned by default
         
+        # Get ghost cell counts from grid if available
+        if grid is not None:
+            self.nghx = getattr(grid, 'nghx', 0)
+            self.nghy = getattr(grid, 'nghy', 0)
+            self.nghz = getattr(grid, 'nghz', 0)
+        else:
+            self.nghx = 0
+            self.nghy = 0
+            self.nghz = 0
+        
+        # Total array size including ghost cells
+        self.nx_tot = nx + 2 * self.nghx
+        self.ny_tot = ny + 2 * self.nghy
+        self.nz_tot = nz + 2 * self.nghz
+        
         # Initialize data array
         if data is not None:
             if self.use_gpu:
@@ -84,12 +99,14 @@ class Field:
                 self.data = np.asarray(data, dtype=dtype)
         else:
             if self.use_gpu:
-                self.data = torch.zeros((nx, ny, nz), 
-                                        dtype=torch.float64 if dtype == np.float64 else torch.float32)
+                torch_dtype = torch.float64 if dtype == np.float64 else torch.float32
+                # Allocate with ghost cells
+                self.data = torch.zeros((self.nx_tot, self.ny_tot, self.nz_tot), dtype=torch_dtype)
                 if torch.cuda.is_available():
                     self.data = self.data.cuda()
             else:
-                self.data = np.zeros((nx, ny, nz), dtype=dtype)
+                # Allocate with ghost cells
+                self.data = np.zeros((self.nx_tot, self.ny_tot, self.nz_tot), dtype=dtype)
         
         # Backup arrays for debugging
         self.backup = None

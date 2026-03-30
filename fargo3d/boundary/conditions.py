@@ -45,14 +45,61 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     """
     bc = BoundaryConditions(grid, params)
 
-    # Apply to all fields
+    # Apply to density and energy (no sign change for reflecting)
     bc.apply(fluid.density)
-    bc.apply(fluid.vx)
-    bc.apply(fluid.vy)
-    bc.apply(fluid.vz)
-
     if fluid.energy is not None:
         bc.apply(fluid.energy)
+
+    # Apply to velocities
+    # For reflecting boundaries, the normal velocity component must be negated
+    zmin_reflecting = params.get('ZMINBOUNDARY', 'periodic') == 'reflecting'
+    zmax_reflecting = params.get('ZMAXBOUNDARY', 'periodic') == 'reflecting'
+    ymin_reflecting = params.get('INNERBOUNDARY', 'open') == 'reflecting'
+    ymax_reflecting = params.get('OUTERBOUNDARY', 'open') == 'reflecting'
+    
+    # Apply VX and VY (tangential to Z boundary, no sign change)
+    bc.apply(fluid.vx)
+    bc.apply(fluid.vy)
+    
+    # Apply VZ (normal to Z boundary)
+    bc.apply(fluid.vz)
+    
+    # Handle reflecting Z boundaries
+    # FARGO3D closed_bc.c: vz[l] = 0.0 at k == NGHZ (first active cell)
+    if zmin_reflecting or zmax_reflecting:
+        nghz = params.get('NGHZ', 3)
+        nz = fluid.vz.data.shape[2]
+        ny = fluid.vz.data.shape[1]
+        nx = fluid.vz.data.shape[0]
+        
+        if HAS_TORCH and isinstance(fluid.vz.data, torch.Tensor):
+            # Negate VZ in ghost cells for reflecting boundaries
+            if zmin_reflecting:
+                fluid.vz.data[:, :, :nghz] = -fluid.vz.data[:, :, :nghz]
+            if zmax_reflecting:
+                fluid.vz.data[:, :, nz-nghz:] = -fluid.vz.data[:, :, nz-nghz:]
+        else:
+            if zmin_reflecting:
+                fluid.vz.data[:, :, :nghz] = -fluid.vz.data[:, :, :nghz]
+            if zmax_reflecting:
+                fluid.vz.data[:, :, nz-nghz:] = -fluid.vz.data[:, :, nz-nghz:]
+    
+    # Handle reflecting Y boundaries (radial)
+    # FARGO3D closed_bc.c: vy[l] = 0.0 at j == NGHY (first active cell)
+    if ymin_reflecting or ymax_reflecting:
+        nghy = params.get('NGHY', 3)
+        ny = fluid.vy.data.shape[1]
+        
+        if HAS_TORCH and isinstance(fluid.vy.data, torch.Tensor):
+            if ymin_reflecting:
+                fluid.vy.data[:, :nghy, :] = -fluid.vy.data[:, :nghy, :]
+            if ymax_reflecting:
+                fluid.vy.data[:, ny-nghy:, :] = -fluid.vy.data[:, ny-nghy:, :]
+        else:
+            if ymin_reflecting:
+                fluid.vy.data[:, :nghy, :] = -fluid.vy.data[:, :nghy, :]
+            if ymax_reflecting:
+                fluid.vy.data[:, ny-nghy:, :] = -fluid.vy.data[:, ny-nghy:, :]
 
 
 class BoundaryConditions:
@@ -173,29 +220,58 @@ def apply_open_y(
         nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
+    
+    # Get ghost cell count from grid if available
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    
+    # Check if field has ghost cells (shape larger than active grid)
+    has_ghost_cells = ny > grid_ny
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
         # GPU implementation
-        if inner:
-            # Inner boundary: copy from first active cell
-            source = field[:, nghost, :].unsqueeze(1)  # Shape: (nx, 1, nz)
-            field[:, :nghost, :] = source.expand(nx, nghost, nz)
+        if has_ghost_cells:
+            # Field has ghost cells - indices are offset
+            if inner:
+                # Inner boundary: copy from first active cell
+                source = field[:, nghy, :].unsqueeze(1)  # First active cell
+                field[:, :nghy, :] = source.expand(nx, nghy, nz)
+            else:
+                # Outer boundary: copy from last active cell
+                source = field[:, nghy + grid_ny - 1, :].unsqueeze(1)
+                field[:, nghy + grid_ny:, :] = source.expand(nx, nghy, nz)
         else:
-            # Outer boundary: copy from last active cell
-            source = field[:, ny - nghost - 1, :].unsqueeze(1)
-            field[:, ny - nghost:, :] = source.expand(nx, nghost, nz)
+            # No ghost cells in field - use nghost parameter
+            if inner:
+                source = field[:, nghost, :].unsqueeze(1)
+                field[:, :nghost, :] = source.expand(nx, nghost, nz)
+            else:
+                source = field[:, ny - nghost - 1, :].unsqueeze(1)
+                field[:, ny - nghost:, :] = source.expand(nx, nghost, nz)
     else:
         # CPU implementation
-        if inner:
-            for j in range(nghost):
-                for i in range(nx):
-                    for k in range(nz):
-                        field[i, j, k] = field[i, nghost, k]
+        if has_ghost_cells:
+            if inner:
+                for j in range(nghy):
+                    for i in range(nx):
+                        for k in range(nz):
+                            field[i, j, k] = field[i, nghy, k]
+            else:
+                for j in range(nghy + grid_ny, ny):
+                    for i in range(nx):
+                        for k in range(nz):
+                            field[i, j, k] = field[i, nghy + grid_ny - 1, k]
         else:
-            for j in range(ny - nghost, ny):
-                for i in range(nx):
-                    for k in range(nz):
-                        field[i, j, k] = field[i, ny - nghost - 1, k]
+            if inner:
+                for j in range(nghost):
+                    for i in range(nx):
+                        for k in range(nz):
+                            field[i, j, k] = field[i, nghost, k]
+            else:
+                for j in range(ny - nghost, ny):
+                    for i in range(nx):
+                        for k in range(nz):
+                            field[i, j, k] = field[i, ny - nghost - 1, k]
 
 
 def apply_reflecting_y(
@@ -263,29 +339,58 @@ def apply_open_z(
         nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
+    
+    # Get ghost cell count from grid if available
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    
+    # Check if field has ghost cells (shape larger than active grid)
+    has_ghost_cells = nz > grid_nz
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
         # GPU implementation
-        if lower:
-            # Lower boundary: copy from first active cell
-            source = field[:, :, nghost].unsqueeze(2)  # Shape: (nx, ny, 1)
-            field[:, :, :nghost] = source.expand(nx, ny, nghost)
+        if has_ghost_cells:
+            # Field has ghost cells - indices are offset
+            if lower:
+                # Lower boundary: copy from first active cell
+                source = field[:, :, nghz].unsqueeze(2)  # First active cell
+                field[:, :, :nghz] = source.expand(nx, ny, nghz)
+            else:
+                # Upper boundary: copy from last active cell
+                source = field[:, :, nghz + grid_nz - 1].unsqueeze(2)
+                field[:, :, nghz + grid_nz:] = source.expand(nx, ny, nghz)
         else:
-            # Upper boundary: copy from last active cell
-            source = field[:, :, nz - nghost - 1].unsqueeze(2)
-            field[:, :, nz - nghost:] = source.expand(nx, ny, nghost)
+            # No ghost cells in field - use nghost parameter
+            if lower:
+                source = field[:, :, nghost].unsqueeze(2)
+                field[:, :, :nghost] = source.expand(nx, ny, nghost)
+            else:
+                source = field[:, :, nz - nghost - 1].unsqueeze(2)
+                field[:, :, nz - nghost:] = source.expand(nx, ny, nghost)
     else:
         # CPU implementation
-        if lower:
-            for k in range(nghost):
-                for i in range(nx):
-                    for j in range(ny):
-                        field[i, j, k] = field[i, j, nghost]
+        if has_ghost_cells:
+            if lower:
+                for k in range(nghz):
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, nghz]
+            else:
+                for k in range(nghz + grid_nz, nz):
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, nghz + grid_nz - 1]
         else:
-            for k in range(nz - nghost, nz):
-                for i in range(nx):
-                    for j in range(ny):
-                        field[i, j, k] = field[i, j, nz - nghost - 1]
+            if lower:
+                for k in range(nghost):
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, nghost]
+            else:
+                for k in range(nz - nghost, nz):
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, nz - nghost - 1]
 
 
 def apply_reflecting_z(
@@ -307,31 +412,62 @@ def apply_reflecting_z(
         nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
+    
+    # Get ghost cell count from grid if available
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    
+    # Check if field has ghost cells (shape larger than active grid)
+    has_ghost_cells = nz > grid_nz
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
         # GPU implementation
-        if lower:
-            for k in range(nghost):
-                k_src = 2 * nghost - 1 - k
-                field[:, :, k] = field[:, :, k_src]
+        if has_ghost_cells:
+            if lower:
+                for k in range(nghz):
+                    k_src = 2 * nghz - 1 - k
+                    field[:, :, k] = field[:, :, k_src]
+            else:
+                for k in range(nghz + grid_nz, nz):
+                    k_src = 2 * (nghz + grid_nz - 1) - k
+                    field[:, :, k] = field[:, :, k_src]
         else:
-            for k in range(nz - nghost, nz):
-                k_src = 2 * (nz - nghost - 1) - k
-                field[:, :, k] = field[:, :, k_src]
+            if lower:
+                for k in range(nghost):
+                    k_src = 2 * nghost - 1 - k
+                    field[:, :, k] = field[:, :, k_src]
+            else:
+                for k in range(nz - nghost, nz):
+                    k_src = 2 * (nz - nghost - 1) - k
+                    field[:, :, k] = field[:, :, k_src]
     else:
         # CPU implementation
-        if lower:
-            for k in range(nghost):
-                k_src = 2 * nghost - 1 - k
-                for i in range(nx):
-                    for j in range(ny):
-                        field[i, j, k] = field[i, j, k_src]
+        if has_ghost_cells:
+            if lower:
+                for k in range(nghz):
+                    k_src = 2 * nghz - 1 - k
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, k_src]
+            else:
+                for k in range(nghz + grid_nz, nz):
+                    k_src = 2 * (nghz + grid_nz - 1) - k
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, k_src]
         else:
-            for k in range(nz - nghost, nz):
-                k_src = 2 * (nz - nghost - 1) - k
-                for i in range(nx):
-                    for j in range(ny):
-                        field[i, j, k] = field[i, j, k_src]
+            if lower:
+                for k in range(nghost):
+                    k_src = 2 * nghost - 1 - k
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, k_src]
+            else:
+                for k in range(nz - nghost, nz):
+                    k_src = 2 * (nz - nghost - 1) - k
+                    for i in range(nx):
+                        for j in range(ny):
+                            field[i, j, k] = field[i, j, k_src]
 
 
 def apply_shearing_periodic(

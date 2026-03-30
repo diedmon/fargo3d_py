@@ -56,6 +56,9 @@ class Grid:
         xmin: Optional[np.ndarray] = None,
         ymin: Optional[np.ndarray] = None,
         zmin: Optional[np.ndarray] = None,
+        xmin_val: Optional[float] = None,
+        ymin_val: Optional[float] = None,
+        zmin_val: Optional[float] = None,
         xmax: Optional[float] = None,
         ymax: Optional[float] = None,
         zmax: Optional[float] = None,
@@ -69,15 +72,18 @@ class Grid:
     ):
         """
         Initialize the grid.
-        
+
         Args:
             nx: Number of cells in X direction
             ny: Number of cells in Y direction
             nz: Number of cells in Z direction
             coordsys: Coordinate system type
-            xmin: Pre-defined X boundaries (optional)
-            ymin: Pre-defined Y boundaries (optional)
-            zmin: Pre-defined Z boundaries (optional)
+            xmin: Pre-defined X boundary array (optional)
+            ymin: Pre-defined Y boundary array (optional)
+            zmin: Pre-defined Z boundary array (optional)
+            xmin_val: Minimum X value (if xmin array not provided)
+            ymin_val: Minimum Y value (if ymin array not provided)
+            zmin_val: Minimum Z value (if zmin array not provided)
             xmax: Maximum X value (if xmin not provided)
             ymax: Maximum Y value (if ymin not provided)
             zmax: Maximum Z value (if zmin not provided)
@@ -108,7 +114,7 @@ class Grid:
         self.pitch = nx   # Pitch for memory alignment
         
         # Initialize cell boundaries
-        self._init_boundaries(xmin, ymin, zmin, xmax, ymax, zmax)
+        self._init_boundaries(xmin, ymin, zmin, xmin_val, ymin_val, zmin_val, xmax, ymax, zmax)
         
         # Initialize cell centers
         self._init_centers()
@@ -124,6 +130,9 @@ class Grid:
         xmin: Optional[np.ndarray],
         ymin: Optional[np.ndarray],
         zmin: Optional[np.ndarray],
+        xmin_val: Optional[float],
+        ymin_val: Optional[float],
+        zmin_val: Optional[float],
         xmax: Optional[float],
         ymax: Optional[float],
         zmax: Optional[float],
@@ -133,47 +142,51 @@ class Grid:
         if xmin is not None:
             self.xmin = xmin.copy()
         else:
+            # Use provided xmin_val, or appropriate defaults
             if self.coordsys == CoordinateSystem.CARTESIAN:
-                x0 = 0.0
+                x0 = xmin_val if xmin_val is not None else 0.0
                 x1 = xmax if xmax is not None else 1.0
             else:
-                x0 = 0.0  # Azimuthal angle starts at 0
-                x1 = xmax if xmax is not None else 2.0 * np.pi
-            
+                # For cylindrical/spherical: default to -pi to pi for full disk
+                x0 = xmin_val if xmin_val is not None else -np.pi
+                x1 = xmax if xmax is not None else np.pi
+
             if self.spacing_x == "uniform":
                 self.xmin = np.linspace(x0, x1, self.nx + 1)
             elif self.spacing_x == "log":
-                self.xmin = np.logspace(np.log10(x0 + 1e-10), np.log10(x1), self.nx + 1)
-        
+                self.xmin = np.logspace(np.log10(abs(x0) + 1e-10), np.log10(x1), self.nx + 1)
+
         # Y boundaries (radial in cylindrical/spherical)
         if ymin is not None:
             self.ymin = ymin.copy()
         else:
-            y0 = 0.1  # Default inner radius
+            y0 = ymin_val if ymin_val is not None else 0.1  # Default inner radius
             y1 = ymax if ymax is not None else 2.0
-            
+
             if self.log_grid or self.spacing_y == "log":
                 self.ymin = np.logspace(np.log10(y0), np.log10(y1), self.ny + 1)
             else:
                 self.ymin = np.linspace(y0, y1, self.ny + 1)
-        
+
         # Z boundaries (vertical in cylindrical, polar in spherical)
         if zmin is not None:
             self.zmin = zmin.copy()
         else:
             if self.coordsys == CoordinateSystem.SPHERICAL:
-                z0 = 0.0  # Polar angle
+                z0 = zmin_val if zmin_val is not None else 0.0  # Polar angle
                 z1 = zmax if zmax is not None else np.pi
             else:
-                z0 = -0.5  # Vertical extent
+                z0 = zmin_val if zmin_val is not None else -0.5  # Vertical extent
                 z1 = zmax if zmax is not None else 0.5
-            
+
             if self.spacing_z == "uniform":
                 self.zmin = np.linspace(z0, z1, self.nz + 1)
             elif self.spacing_z == "log":
                 self.zmin = np.logspace(np.log10(abs(z0) + 1e-10), np.log10(abs(z1)), self.nz + 1)
         
         # Include ghost cells
+        # Note: Ghost cells are only on the LEFT side for boundary conditions
+        # The field arrays don't include ghost cells - they're handled separately
         if self.nghx > 0:
             dx = self.xmin[1] - self.xmin[0]
             ghost_left = self.xmin[0] - dx * np.arange(self.nghx, 0, -1)

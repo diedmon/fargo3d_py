@@ -1,0 +1,56 @@
+# P3DISO simulation parameters
+# Copied from FARGO3D setups/p3diso/p3diso.par
+
+Setup                   p3diso
+
+### Disk parameters
+
+AspectRatio             0.05                    # Thickness over Radius in the disc
+Sigma0                  6.3661977237e-4         # Surface Density at r=1
+Nu                      1.0e-5                  # Uniform kinematic viscosity
+SigmaSlope              1.0                     # Slope of surface density profile
+FlaringIndex            0.5                     # Flaring index for disk thickness
+
+### Planet parameters
+
+PlanetConfig            planets/SuperEarth.cfg
+ThicknessSmoothing      0.1                     # Smoothing parameter in disk thickness
+
+### Numerical method parameters
+
+Disk                    YES
+OmegaFrame              1.0                     # Frame rotation rate
+Frame                   F                       # Frame type (F=Fixed)
+IndirectTerm            No                      # Include indirect term
+
+### Boundary conditions
+# Y boundaries (radial): open (outflow) at inner and outer edges
+InnerBoundary           open                    # Inner radial boundary (outflow)
+OuterBoundary           open                    # Outer radial boundary (outflow)
+# Z boundaries (colatitude): reflecting at equator for half-disk
+ZminBoundary            reflecting              # Lower colatitude boundary
+ZmaxBoundary            reflecting              # Upper colatitude boundary (equator)
+
+### Mesh parameters (Spherical coordinates)
+# X = Azimuth (phi), Y = Radius (r), Z = Colatitude (theta)
+
+Nx                      100                     # Azimuthal number of zones
+Ny                      80                      # Radial number of zones
+Nz                      20                      # Number of zones in colatitude
+Ymin                    0.6                     # Inner boundary radius
+Ymax                    1.5                     # Outer boundary radius
+Zmin                    1.4207963267948966      # Lower colatitude boundary (pi/2 - 0.15)
+Zmax                    1.5707963267948966      # Upper colatitude boundary (pi/2)
+Xmin                    -3.141592653589793      # Azimuthal minimum (-pi)
+Xmax                    3.141592653589793       # Azimuthal maximum (pi)
+
+### Output control parameters
+
+Ntot                    10001                   # Total number of time steps
+Ninterm                 1                       # Time steps between outputs
+DT                      0.314159265359          # Time step length (2PI = 1 orbit)
+OutputDir               outputs/p3diso
+
+### Fields to output
+Field                   gasdens
+PlotLine                field[-1,:,:]

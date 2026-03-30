@@ -167,6 +167,19 @@ class Simulation:
         # Initialize from parameters
         self._init_from_params()
     
+    @property
+    def coordinate_system(self):
+        """Get the coordinate system."""
+        return self.grid.coordsys if hasattr(self, 'grid') else None
+    
+    @coordinate_system.setter
+    def coordinate_system(self, value):
+        """Set the coordinate system."""
+        if hasattr(self, 'grid'):
+            self.grid.coordsys = value
+        else:
+            self._pending_coordsys = value
+    
     def _init_from_params(self):
         """Initialize simulation from parameters."""
         # Get grid dimensions
@@ -184,23 +197,26 @@ class Simulation:
             coordsys = CoordinateSystem.CYLINDRICAL
         
         # Get grid boundaries
-        xmin = self.params.get("XMIN", 0.0)
-        xmax = self.params.get("XMAX", 2.0 * 3.14159265359)
-        ymin = self.params.get("YMIN", 0.1)
+        xmin_val = self.params.get("XMIN", None)
+        xmax = self.params.get("XMAX", 2.0 * np.pi)
+        ymin_val = self.params.get("YMIN", None)
         ymax = self.params.get("YMAX", 2.0)
-        zmin = self.params.get("ZMIN", -0.5)
+        zmin_val = self.params.get("ZMIN", None)
         zmax = self.params.get("ZMAX", 0.5)
-        
+
         # Get spacing
         spacing = self.params.get("SPACING", "N")
         log_grid = spacing == "L" or self.params.get("LOGGRID", False)
-        
-        # Create grid
+
+        # Create grid - pass min/max values for all coordinates
         self.grid = Grid(
             nx=nx,
             ny=ny,
             nz=nz,
             coordsys=coordsys,
+            xmin_val=xmin_val,
+            ymin_val=ymin_val,
+            zmin_val=zmin_val,
             xmax=xmax,
             ymax=ymax,
             zmax=zmax,
@@ -307,6 +323,13 @@ class Simulation:
         print(f"Starting simulation: {self.setup_name}")
         print(f"Grid: nx={self.grid.nx}, ny={self.grid.ny}, nz={self.grid.nz}")
         print(f"Total steps: {ntot}")
+        print(f"DT (output interval): {dt}")
+        
+        # Debug: Check if we have valid fluids
+        print(f"Number of fluids: {len(self.fluids)}")
+        if len(self.fluids) > 0:
+            print(f"Density range: {self.fluids[0].density.data.min():.2e} to {self.fluids[0].density.data.max():.2e}")
+            print(f"VX range: {self.fluids[0].vx.data.min():.4f} to {self.fluids[0].vx.data.max():.4f}")
 
         for i in range(start_step, ntot + 1):
             # Time step loop
@@ -314,6 +337,7 @@ class Simulation:
 
             # Inner time stepping loop (CFL-controlled)
             dtemp = 0.0
+            inner_iterations = 0  # Safety counter
             while dtemp < dt:
                 # FARGO: Compute vx_med BEFORE CFL (like in original FARGO3D main.c)
                 # This ensures the azimuthal mean velocity is fresh for accurate CFL
@@ -325,23 +349,63 @@ class Simulation:
                 # Compute CFL time step (now uses fresh vx_med for residual velocity)
                 step_dt = self.compute_cfl()
                 
+                # CRITICAL: Ensure minimum dt to avoid division by zero
+                # FARGO3D doesn't have this issue because C doesn't have float precision
+                MIN_DT = 1e-12
+                step_dt = max(step_dt, MIN_DT)
+
                 # Adjust final step
                 if dtemp + step_dt > dt:
                     step_dt = dt - dtemp
-                
+                    # Ensure step_dt is still positive after adjustment
+                    step_dt = max(step_dt, MIN_DT)
+
                 # Sources step
                 self.sources(step_dt)
-                
+
                 # Transport step
                 self.transport(step_dt)
-                
+
+                # Apply density floor (FARGO3D floor.c uses 1e-11)
+                DENSITY_FLOOR = 1e-11
+                for fluid in self.fluids:
+                    if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
+                        # FARGO3D: if (dens[ll]<1.0e-11) dens[ll] = 1.0e-11;
+                        fluid.density.data.clamp_(min=DENSITY_FLOOR)
+                    else:
+                        fluid.density.data = np.maximum(fluid.density.data, DENSITY_FLOOR)
+
                 # Update time
                 dtemp += step_dt
                 self.time_info.physical_time += step_dt
                 self.time_info.dt = step_dt
+                
+                # Safety: limit inner iterations to prevent infinite loops
+                inner_iterations += 1
+                if inner_iterations > 10000:
+                    print(f"WARNING: CFL loop exceeded 10000 iterations at step {i}, forcing advance")
+                    print(f"  dtemp={dtemp:.6f}, dt={dt:.6f}, step_dt={step_dt:.6e}")
+                    break
+            
+            # Progress output every 10 steps
+            if i % 10 == 0:
+                print(f"  Step {i}/{ntot}, t={self.time_info.physical_time:.4f}")
+                
+                # Safety: limit inner iterations to prevent infinite loops
+                inner_iterations += 1
+                if inner_iterations > 10000:
+                    print(f"WARNING: CFL loop exceeded 10000 iterations, forcing advance")
+                    break
             
             # Write outputs at intervals
             if i % ninterm == 0:
+                # Check for NaN before writing
+                for fluid in self.fluids:
+                    if HAS_TORCH:
+                        if torch.any(torch.isnan(fluid.density.data)):
+                            print(f"WARNING: NaN detected in density before output {i // ninterm}")
+                        if torch.any(torch.isnan(fluid.vx.data)):
+                            print(f"WARNING: NaN detected in vx before output {i // ninterm}")
                 self.write_outputs(i // ninterm)
                 print(f"Output {i // ninterm} at t = {self.time_info.physical_time:.4f}")
         
@@ -417,27 +481,27 @@ class Simulation:
         isothermal = not self.params.get("ADIABATIC", False)
 
         for fluid in self.fluids:
-            # FARGO3D: Copy vx_temp to vx before FARGO residual computation
-            # This ensures vx contains the total velocity for Y and Z transport
-            if not self.params.get("STANDARD", False):
-                fluid.copy_velocities_from_temp()  # vx = vx_temp (total velocity)
+            # At this point, Sources has already updated vx, vy, vz, vx_temp, vy_temp, vz_temp
+            # Both vx and vx_temp contain the same values (total velocity after Sources)
+            # FARGO3D uses the velocity fields directly for Z/Y transport
 
-            # Z and Y transport use vx (total velocity for FARGO, or vx_temp for standard)
+            # Z and Y transport use vx, vy, vz (total velocity for FARGO)
             # FARGO3D transport.c: Z and Y happen BEFORE ComputeResidual
             self._transport_handler(fluid, dt, isothermal=isothermal)
 
             # FARGO: X transport with residual velocity
             # FARGO3D transport.c: ComputeResidual happens just before X advection
             if not self.params.get("STANDARD", False):
-                # Compute FARGO residual (sets vx = residual, vx_temp = fractional)
+                # Compute FARGO residual from vx (post-transport velocity)
+                # This sets: vx = residual, vx_temp = fractional residual
                 fargo_step(fluid, self.grid, dt, self.omega_frame, isothermal=isothermal)
 
-                # X transport with residual velocity (vx_temp = fractional)
+                # X transport with fractional residual velocity (vx_temp)
                 self._transport_handler.transport_x_only(fluid, dt, isothermal=isothermal)
 
-                # Shift after X advection
+                # Shift after X advection: shifts density and momenta, reconstructs total velocity
                 from ..fargo.algorithm import fargo_shift
-                fargo_shift(fluid, self.grid, isothermal=isothermal)
+                fargo_shift(fluid, self.grid, omega_frame=self.omega_frame, isothermal=isothermal)
 
         # Fill ghost cells
         for fluid in self.fluids:
