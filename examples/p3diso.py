@@ -17,6 +17,7 @@ import sys
 import os
 import numpy as np
 from datetime import datetime
+from typing import Dict, Any, Optional
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -39,6 +40,117 @@ MSTAR = 1.0      # Central star mass
 R0 = 1.0         # Reference radius
 
 
+def get_p3diso_config() -> Dict[str, Any]:
+    """
+    Get the p3diso simulation configuration as a dictionary.
+    
+    These parameters are copied from the original FARGO3D p3diso.par file.
+    
+    Returns:
+        Dictionary of simulation parameters
+    """
+    config = {
+        # Setup
+        'SETUP': 'p3diso',
+        
+        # Disk parameters
+        'ASPECTRATIO': 0.05,                    # Thickness over Radius in the disc
+        'SIGMA0': 6.3661977237e-4,              # Surface Density at r=1
+        'NU': 1.0e-5,                           # Uniform kinematic viscosity
+        'SIGMASLOPE': 1.0,                      # Slope of surface density profile
+        'FLARINGINDEX': 0.5,                    # Flaring index for disk thickness
+        'ADIABATIC': False,                     # Use adiabatic equation of state
+        'GAMMA': 1.6666666667,                  # Adiabatic index (5/3 for monatomic gas)
+        
+        # Planet parameters
+        'PLANETCONFIG': 'SuperEarth',           # Planet name (in-memory)
+        'THICKNESSSMOOTHING': 0.1,              # Smoothing parameter in disk thickness
+        
+        # Numerical method parameters
+        'DISK': True,
+        'OMEGAFRAME': 1.0,                      # Frame rotation rate
+        'FRAME': 'F',                           # Frame type (F=Fixed)
+        'INDIRECTTERM': False,                  # Include indirect term
+        
+        # Boundary conditions.
+        # Field-specific ghost fills are applied below from p3diso.bound.
+        'INNERBOUNDARY': 'open',
+        'OUTERBOUNDARY': 'open',
+        'ZMINBOUNDARY': 'reflecting',
+        'ZMAXBOUNDARY': 'reflecting',
+        
+        # Stockholm damping.
+        # These values are inherited by FARGO3D from std/stdpar.par because
+        # p3diso.par does not override them, and p3diso.opt enables STOCKHOLM.
+        'STOCKHOLM': True,
+        'DAMPINGZONE': 1.15,
+        'TAUDAMP': 0.3,
+        'KILLINGBCCOLATITUDE': -0.2,
+        
+        # Mesh parameters (Spherical coordinates)
+        # X = Azimuth (phi), Y = Radius (r), Z = Colatitude (theta)
+        'NX': 100,                              # Azimuthal number of zones
+        'NY': 80,                               # Radial number of zones
+        'NZ': 20,                               # Number of zones in colatitude
+        'YMIN': 0.6,                            # Inner boundary radius
+        'YMAX': 1.5,                            # Outer boundary radius
+        'ZMIN': 1.4207963267948966,             # Lower colatitude boundary (pi/2 - 0.15)
+        'ZMAX': 1.5707963267948966,             # Upper colatitude boundary (pi/2)
+        'XMIN': -3.141592653589793,             # Azimuthal minimum (-pi)
+        'XMAX': 3.141592653589793,              # Azimuthal maximum (pi)
+        
+        # Output control parameters
+        'NTOT': 10001,                          # Total number of time steps
+        'NINTERM': 10,                          # Time steps between outputs
+        'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
+        'OUTPUTDIR': 'outputs/p3diso',
+    }
+    return config
+
+
+def get_p3diso_test_config() -> Dict[str, Any]:
+    """
+    Get the p3diso quick test configuration as a dictionary.
+    
+    Reduced resolution for quick testing.
+    
+    Returns:
+        Dictionary of simulation parameters
+    """
+    config = get_p3diso_config()
+    
+    # Override with reduced resolution
+    config.update({
+        'SETUP': 'p3diso_test',
+        'NX': 32,
+        'NY': 24,
+        'NZ': 8,
+        'NTOT': 100,
+        'NINTERM': 10,
+        'OUTPUTDIR': 'outputs/p3diso_test',
+    })
+    return config
+
+
+def get_planet_config() -> Dict[str, Any]:
+    """
+    Get the planet configuration as a dictionary.
+    
+    Copied from FARGO3D planets/SuperEarth.cfg
+    
+    Returns:
+        Dictionary with planet parameters
+    """
+    return {
+        'name': 'SuperEarth',
+        'distance': 1.0,       # Orbital distance
+        'mass': 0.00001,       # Planet mass (in code units)
+        'accretion': 0.0,      # Accretion rate
+        'feels_disk': False,   # Planet feels disk gravity
+        'feels_others': False, # Planet feels other planets
+    }
+
+
 class HDF5Simulation(Simulation):
     """
     Simulation class that outputs each snapshot to a separate HDF5 file.
@@ -48,20 +160,35 @@ class HDF5Simulation(Simulation):
     Each output is named output00000.h5, output00001.h5, etc.
     """
 
-    def __init__(self, *args, output_dir: str = None, **kwargs):
+    def __init__(self, *args, output_dir: str = None, config: Dict[str, Any] = None, **kwargs):
         """
         Initialize HDF5 simulation.
 
         Args:
             output_dir: Output directory for HDF5 files (default: from params)
+            config: Configuration dictionary (alternative to param_file)
             *args, **kwargs: Passed to parent Simulation
         """
+        # If config is provided, create Parameters from it
+        if config is not None and 'params' not in kwargs:
+            params = Parameters()
+            for key, value in config.items():
+                params.set(key, value)
+            kwargs['params'] = params
+        
         super().__init__(*args, **kwargs)
         self.h5_output_dir = output_dir or self.output_dir
+        
+        # Store planet config in memory
+        self._planet_config = get_planet_config()
 
     def _write_h5_file(self, output_number: int):
         """
         Write a single output snapshot to an HDF5 file.
+
+        This function writes ONLY ACTIVE CELLS (no ghost cells) to the HDF5 file.
+        This aligns with FARGO3D's standard output behavior and ensures
+        proper visualization.
 
         Args:
             output_number: Output snapshot number
@@ -75,6 +202,11 @@ class HDF5Simulation(Simulation):
         # Create HDF5 file for this snapshot
         h5_file = os.path.join(self.h5_output_dir, f"output{output_number:05d}.h5")
 
+        # Get ghost cell counts
+        nghx = self.grid.nghx
+        nghy = self.grid.nghy
+        nghz = self.grid.nghz
+
         with h5py.File(h5_file, 'w') as f:
             # Write metadata as attributes on root
             f.attrs['setup_name'] = self.setup_name
@@ -84,51 +216,93 @@ class HDF5Simulation(Simulation):
             f.attrs['physical_time'] = self.time_info.physical_time
             f.attrs['dt'] = self.time_info.dt
 
-            # Write grid data
+            # Write grid data - ACTIVE CELLS ONLY
             grid_group = f.create_group('grid')
-            grid_group.create_dataset('xmed', data=self.grid.xmed, compression='gzip')
-            grid_group.create_dataset('ymed', data=self.grid.ymed, compression='gzip')
-            grid_group.create_dataset('zmed', data=self.grid.zmed, compression='gzip')
-            grid_group.create_dataset('xmin', data=self.grid.xmin, compression='gzip')
-            grid_group.create_dataset('ymin', data=self.grid.ymin, compression='gzip')
-            grid_group.create_dataset('zmin', data=self.grid.zmin, compression='gzip')
-            # Max values are the last boundary values
-            grid_group.create_dataset('xmax', data=np.array([self.grid.xmin[-1]]), compression='gzip')
-            grid_group.create_dataset('ymax', data=np.array([self.grid.ymin[-1]]), compression='gzip')
-            grid_group.create_dataset('zmax', data=np.array([self.grid.zmin[-1]]), compression='gzip')
-            grid_group.create_dataset('dx', data=self.grid.dx, compression='gzip')
-            grid_group.create_dataset('dy', data=self.grid.dy, compression='gzip')
-            grid_group.create_dataset('dz', data=self.grid.dz, compression='gzip')
+            
+            # Active cell coordinates
+            xmed_active = self.grid.xmed[nghx:nghx + self.grid.nx]
+            ymed_active = self.grid.ymed[nghy:nghy + self.grid.ny]
+            zmed_active = self.grid.zmed[nghz:nghz + self.grid.nz]
+            
+            grid_group.create_dataset('xmed', data=xmed_active, compression='gzip')
+            grid_group.create_dataset('ymed', data=ymed_active, compression='gzip')
+            grid_group.create_dataset('zmed', data=zmed_active, compression='gzip')
+            
+            # Boundary arrays
+            xmin_active = self.grid.xmin[nghx:nghx + self.grid.nx + 1]
+            ymin_active = self.grid.ymin[nghy:nghy + self.grid.ny + 1]
+            zmin_active = self.grid.zmin[nghz:nghz + self.grid.nz + 1]
+            
+            grid_group.create_dataset('xmin', data=xmin_active, compression='gzip')
+            grid_group.create_dataset('ymin', data=ymin_active, compression='gzip')
+            grid_group.create_dataset('zmin', data=zmin_active, compression='gzip')
+            
+            # Cell sizes
+            dx_active = self.grid.dx[nghx:nghx + self.grid.nx]
+            dy_active = self.grid.dy[nghy:nghy + self.grid.ny]
+            dz_active = self.grid.dz[nghz:nghz + self.grid.nz]
+            
+            grid_group.create_dataset('dx', data=dx_active, compression='gzip')
+            grid_group.create_dataset('dy', data=dy_active, compression='gzip')
+            grid_group.create_dataset('dz', data=dz_active, compression='gzip')
             grid_group.attrs['nx'] = self.grid.nx
             grid_group.attrs['ny'] = self.grid.ny
             grid_group.attrs['nz'] = self.grid.nz
 
             # Write simulation parameters
             params_group = f.create_group('parameters')
-            for key, param_def in self.params.params.items():
-                value = param_def.value
-                if isinstance(value, str):
-                    params_group.attrs[key] = value
-                elif isinstance(value, bool):
-                    params_group.attrs[key] = int(value)
-                elif isinstance(value, (int, float)):
-                    params_group.attrs[key] = value
+            for key, value in self.params.params.items():
+                if isinstance(value.value, str):
+                    params_group.attrs[key] = value.value
+                elif isinstance(value.value, bool):
+                    params_group.attrs[key] = int(value.value)
+                elif isinstance(value.value, (int, float)):
+                    params_group.attrs[key] = value.value
 
-            # Write each fluid's fields
+            # Write each fluid's fields - ACTIVE CELLS ONLY
             for fluid in self.fluids:
                 fluid_group = f.create_group(fluid.name)
 
-                # Write density
-                fluid_group.create_dataset('density', data=fluid.density.numpy(), compression='gzip')
+                field_nghx = fluid.density.nghx
+                field_nghy = fluid.density.nghy
+                field_nghz = fluid.density.nghz
 
-                # Write velocities
-                fluid_group.create_dataset('vx', data=fluid.vx.numpy(), compression='gzip')
-                fluid_group.create_dataset('vy', data=fluid.vy.numpy(), compression='gzip')
-                fluid_group.create_dataset('vz', data=fluid.vz.numpy(), compression='gzip')
+                # Write density (active cells only)
+                density_active = fluid.density.numpy()[
+                    field_nghx:field_nghx + self.grid.nx,
+                    field_nghy:field_nghy + self.grid.ny,
+                    field_nghz:field_nghz + self.grid.nz
+                ]
+                fluid_group.create_dataset('density', data=density_active, compression='gzip')
+
+                # Write velocities (active cells only)
+                vx_active = fluid.vx.numpy()[
+                    field_nghx:field_nghx + self.grid.nx,
+                    field_nghy:field_nghy + self.grid.ny,
+                    field_nghz:field_nghz + self.grid.nz
+                ]
+                vy_active = fluid.vy.numpy()[
+                    field_nghx:field_nghx + self.grid.nx,
+                    field_nghy:field_nghy + self.grid.ny,
+                    field_nghz:field_nghz + self.grid.nz
+                ]
+                vz_active = fluid.vz.numpy()[
+                    field_nghx:field_nghx + self.grid.nx,
+                    field_nghy:field_nghy + self.grid.ny,
+                    field_nghz:field_nghz + self.grid.nz
+                ]
+                fluid_group.create_dataset('vx', data=vx_active, compression='gzip')
+                fluid_group.create_dataset('vy', data=vy_active, compression='gzip')
+                fluid_group.create_dataset('vz', data=vz_active, compression='gzip')
 
                 # Write energy if present
                 if fluid.energy is not None:
-                    fluid_group.create_dataset('energy', data=fluid.energy.numpy(), compression='gzip')
+                    energy_active = fluid.energy.numpy()[
+                        field_nghx:field_nghx + self.grid.nx,
+                        field_nghy:field_nghy + self.grid.ny,
+                        field_nghz:field_nghz + self.grid.nz
+                    ]
+                    fluid_group.create_dataset('energy', data=energy_active, compression='gzip')
 
                 # Write fluid metadata
                 fluid_group.attrs['name'] = fluid.name
@@ -146,114 +320,39 @@ class HDF5Simulation(Simulation):
         h5_file = self._write_h5_file(output_number)
         print(f"  Written: {h5_file}")
 
-    # Use parent class's run() method which has correct FARGO transport logic
-    # The parent Simulation.run() calls self.write_outputs() which we override above
 
-
-def create_p3diso_param_file(filename: str):
-    """
-    Create a parameter file for the p3diso simulation.
-    
-    These parameters are copied from the original FARGO3D p3diso.par file.
-    """
-    content = """# P3DISO simulation parameters
-# Copied from FARGO3D setups/p3diso/p3diso.par
-
-Setup                   p3diso
-
-### Disk parameters
-
-AspectRatio             0.05                    # Thickness over Radius in the disc
-Sigma0                  6.3661977237e-4         # Surface Density at r=1
-Nu                      1.0e-5                  # Uniform kinematic viscosity
-SigmaSlope              1.0                     # Slope of surface density profile
-FlaringIndex            0.5                     # Flaring index for disk thickness
-
-### Planet parameters
-
-PlanetConfig            planets/SuperEarth.cfg
-ThicknessSmoothing      0.1                     # Smoothing parameter in disk thickness
-
-### Numerical method parameters
-
-Disk                    YES
-OmegaFrame              1.0                     # Frame rotation rate
-Frame                   F                       # Frame type (F=Fixed)
-IndirectTerm            No                      # Include indirect term
-
-### Boundary conditions
-# Y boundaries (radial): open (outflow) at inner and outer edges
-InnerBoundary           open                    # Inner radial boundary (outflow)
-OuterBoundary           open                    # Outer radial boundary (outflow)
-# Z boundaries (colatitude): reflecting at equator for half-disk
-ZminBoundary            reflecting              # Lower colatitude boundary
-ZmaxBoundary            reflecting              # Upper colatitude boundary (equator)
-
-### Mesh parameters (Spherical coordinates)
-# X = Azimuth (phi), Y = Radius (r), Z = Colatitude (theta)
-
-Nx                      100                     # Azimuthal number of zones
-Ny                      80                      # Radial number of zones
-Nz                      20                      # Number of zones in colatitude
-Ymin                    0.6                     # Inner boundary radius
-Ymax                    1.5                     # Outer boundary radius
-Zmin                    1.4207963267948966      # Lower colatitude boundary (pi/2 - 0.15)
-Zmax                    1.5707963267948966      # Upper colatitude boundary (pi/2)
-Xmin                    -3.141592653589793      # Azimuthal minimum (-pi)
-Xmax                    3.141592653589793       # Azimuthal maximum (pi)
-
-### Output control parameters
-
-Ntot                    10001                   # Total number of time steps
-Ninterm                 1                       # Time steps between outputs
-DT                      0.314159265359          # Time step length (2PI = 1 orbit)
-OutputDir               outputs/p3diso
-
-### Fields to output
-Field                   gasdens
-PlotLine                field[-1,:,:]
-"""
-    with open(filename, 'w') as f:
-        f.write(content)
-
-
-def create_planet_config(filename: str):
-    """
-    Create a planet configuration file for SuperEarth.
-    
-    Copied from FARGO3D planets/SuperEarth.cfg
-    """
-    content = """###########################################################
-#
-#   Planetary system initial configuration
-#
-# Note: Accretion is the inverse of the accretion
-#       time scale (1.0 for Kley's standard set-up)
-#       Set to 0 to turn accretion off
-###########################################################
-
-# Planet Name   Distance        Mass     Accretion   Feels Disk      Feels Others
-SuperEarth      1.0             0.00001  0.0         NO              NO
-"""
-    with open(filename, 'w') as f:
-        f.write(content)
-
-
-def init_p3diso_conditions(sim: Simulation):
+def init_p3diso_conditions(sim: Simulation, adiabatic: bool = False):
     """
     Initialize the p3diso disk conditions.
 
     This initialization follows the condinit.c from the original FARGO3D p3diso setup.
-    It sets up a locally isothermal disk in spherical coordinates with:
+    It sets up a disk in spherical coordinates with:
     - Power-law surface density profile
     - Flared disk structure (with FlaringIndex)
     - Keplerian rotation with pressure support correction
     - Gaussian vertical structure
+
+    Args:
+        sim: Simulation object
+        adiabatic: If True, use adiabatic equation of state. If False, use locally isothermal.
     """
     grid = sim.grid
     fluid = sim.fluids[0]  # Gas fluid
     params = sim.params
     use_gpu = sim.use_gpu
+
+    # Get adiabatic index (gamma = 5/3 for monatomic gas by default)
+    gamma = params.get("GAMMA", 5.0/3.0)
+
+    # Check if adiabatic mode is enabled from params
+    adiabatic_param = params.get("ADIABATIC", False)
+    if adiabatic_param:
+        adiabatic = True
+
+    if adiabatic:
+        print(f"  Using ADIABATIC equation of state (gamma = {gamma:.4f})")
+    else:
+        print(f"  Using LOCALLY ISOTHERMAL equation of state")
 
     # Check if using GPU
     if use_gpu:
@@ -278,70 +377,83 @@ def init_p3diso_conditions(sim: Simulation):
     print(f"  Omega frame: {omega_frame}")
     print(f"  Using GPU: {use_gpu}")
 
-    # Get grid dimensions
+    # Get grid dimensions - including ghost cells for initialization
     nx = grid.nx
     ny = grid.ny
     nz = grid.nz
     
-    # Get ghost cell counts
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+    # Total dimensions including ghost cells
+    nghx = fluid.density.nghx
+    nghy = fluid.density.nghy
+    nghz = fluid.density.nghz
+    
+    # Get ghost cell coordinates
+    ymed_active = grid.ymed[nghy:nghy + ny]
+    zmed_active = grid.zmed[nghz:nghz + nz]
+    
+    # Build FULL coordinate arrays for all cells (including ghosts on both sides)
+    dy = ymed_active[1] - ymed_active[0] if len(ymed_active) > 1 else 0.1
+    dz = zmed_active[1] - zmed_active[0] if len(zmed_active) > 1 else 0.1
+    
+    # Ghost cells on left (already in grid.ymed/zmed)
+    y_ghost_left = grid.ymed[:nghy]
+    z_ghost_left = grid.zmed[:nghz]
+    
+    # Ghost cells on right (extrapolate from active cells)
+    y_ghost_right = ymed_active[-1] + dy * np.arange(1, nghy + 1)
+    z_ghost_right = zmed_active[-1] + dz * np.arange(1, nghz + 1)
+    
+    # Full coordinate arrays
+    ymed_full = np.concatenate([y_ghost_left, ymed_active, y_ghost_right])
+    zmed_full = np.concatenate([z_ghost_left, zmed_active, z_ghost_right])
 
-    # Initialize energy field for isothermal simulation
-    # FARGO3D stores sound speed in the energy field for isothermal runs
+    # Initialize energy field
     for fluid in sim.fluids:
         fluid.init_energy_field()
-
-    # Create coordinate arrays - use ACTIVE cells only (exclude ghost cells)
-    if use_gpu:
-        ymed = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=torch.float32)
-        zmed = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=torch.float32)
-    else:
-        ymed = grid.ymed[nghy:nghy + ny]
-        zmed = grid.zmed[nghz:nghz + nz]
 
     # Pre-compute constants
     xi = sigma_slope + 1.0 + flaring_index
     beta = 1.0 - 2.0 * flaring_index
 
-    # Vectorized initialization
-    # Create meshgrids for vectorized operations
+    # Total dimensions including ghost cells on both sides
+    nx_tot = nx + 2 * nghx
+    ny_tot = ny + 2 * nghy
+    nz_tot = nz + 2 * nghz
+    
     if use_gpu:
-        j_indices = torch.arange(ny, device=device, dtype=torch.long)
-        k_indices = torch.arange(nz, device=device, dtype=torch.long)
-        j_grid, k_grid = torch.meshgrid(j_indices, k_indices, indexing='ij')
-
-        r = ymed[j_grid]  # Radius at each (j, k)
-        theta = zmed[k_grid]  # Colatitude at each (j, k)
+        # GPU implementation
+        y_3d = torch.tensor(ymed_full, device=device, dtype=torch.float32).view(1, -1, 1)
+        z_3d = torch.tensor(zmed_full, device=device, dtype=torch.float32).view(1, 1, -1)
+        
+        # Broadcast to [1, ny_tot, nz_tot]
+        r = y_3d.expand(1, ny_tot, nz_tot)
+        theta = z_3d.expand(1, ny_tot, nz_tot)
         sin_theta = torch.sin(theta)
-
-        # Scale height at each radius (flared disk)
+        
+        # Scale height
         h = aspect_ratio * torch.pow(r / R0, flaring_index)
-
+        
         # Keplerian angular velocity
-        omega_k = torch.sqrt(G * MSTAR / (r * r * r))
-
-        # Azimuthal velocity (Keplerian) - WITHOUT sin(theta) factor!
-        # FARGO3D: v1[l] = omega*r = sqrt(GM/r)
+        omega_k = torch.sqrt(G * MSTAR / (r * r * r + 1e-30))
+        
+        # Azimuthal velocity
         v_phi = r * omega_k
-
+        
         # Pressure support correction
-        # FARGO3D: v1[l] *= sqrt(pow(sin(Zmed(k)),-2.*FLARINGINDEX)-(beta+xi)*h*h)
         pressure_term = torch.pow(torch.clamp(sin_theta, min=1e-10), -2.0 * flaring_index) - (beta + xi) * h * h
         pressure_term = torch.clamp(pressure_term, min=0)
         v_phi = v_phi * torch.sqrt(pressure_term + 1e-30)
-
+        
         # Subtract frame rotation
-        # FARGO3D: v1[l] -= OMEGAFRAME*r*sin(Zmed(k))
         v_phi = v_phi - omega_frame * r * sin_theta
-
+        
         # Density profile
         if flaring_index != 0.0:
             rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
             rho = rho_base * torch.pow(r / R0, -xi)
             sin_theta_power = -xi - beta
             rho = rho * torch.pow(torch.clamp(sin_theta, min=1e-10), sin_theta_power)
-
+            
             sin_theta_inv = torch.pow(torch.clamp(sin_theta, min=1e-10), -2.0 * flaring_index)
             exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h * h + 1e-30)
             exp_factor = torch.clamp(exp_factor, -700, 700)
@@ -350,129 +462,196 @@ def init_p3diso_conditions(sim: Simulation):
             rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
             rho = rho_base * torch.pow(r / R0, -xi)
             rho = rho * torch.pow(torch.clamp(sin_theta, min=1e-10), -beta - xi + 1.0 / (h * h + 1e-30))
-
-        # Floor density (FARGO3D floor.c uses 1e-11)
+        
+        # Floor density
         rho = torch.clamp(rho, min=1e-11)
-
+        
         # Sound speed
-        cs = h * torch.sqrt(G * MSTAR / r)
-
-        # Now expand to 3D and assign to ACTIVE cells only (ghost cells at boundaries)
-        # Active cells are in range [nghx:nx+nghx, nghy:ny+nghy, nghz:nz+nghz]
-        nghx = fluid.density.nghx
-        nghy = fluid.density.nghy
-        nghz = fluid.density.nghz
+        cs = h * torch.sqrt(G * MSTAR / (r + 1e-30))
         
-        for i in range(nx):
-            fluid.density.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = rho
-            fluid.vx.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = v_phi
-            fluid.vy.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = 0.0
-            fluid.vz.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = 0.0
-            if fluid.energy is not None:
-                fluid.energy.data[i + nghx, nghy:nghy + ny, nghz:nghz + nz] = cs
+        # Energy
+        if adiabatic:
+            energy_value = cs * cs * rho / (gamma - 1.0)
+        else:
+            energy_value = cs
+        
+        # Assign to ALL cells including ghosts
+        fluid.density.data[:] = rho.expand(nx_tot, ny_tot, nz_tot)
+        fluid.vx.data[:] = v_phi.expand(nx_tot, ny_tot, nz_tot)
+        fluid.vy.data[:] = 0.0
+        fluid.vz.data[:] = 0.0
+        if fluid.energy is not None:
+            fluid.energy.data[:] = energy_value.expand(nx_tot, ny_tot, nz_tot)
     else:
-        # CPU path with NumPy
-        # Get ghost cell counts
-        nghx = fluid.density.nghx
-        nghy = fluid.density.nghy
-        nghz = fluid.density.nghz
-        
-        for k in range(nz):
-            theta = zmed[k]  # Colatitude
+        # CPU implementation
+        for k in range(nz_tot):
+            theta = zmed_full[k]
             sin_theta = np.sin(theta)
-
-            for j in range(ny):
-                r = ymed[j]  # Radius
-
-                # Skip invalid radii
+            
+            for j in range(ny_tot):
+                r = ymed_full[j]
+                
                 if r <= 0:
                     continue
-
+                
                 r3 = r * r * r
-                omega_k = np.sqrt(G * MSTAR / r3)  # Keplerian angular velocity
-
-                # Scale height at this radius (flared disk)
+                omega_k = np.sqrt(G * MSTAR / (r3 + 1e-30))
+                
+                # Scale height
                 h = aspect_ratio * np.power(r / R0, flaring_index)
-
-                # Ensure h is valid
-                if h <= 0 or np.isnan(h) or np.isinf(h):
-                    continue
-
-                for i in range(nx):
-                    # Set radial and vertical velocities to zero
-                    # Use ghost cell offset for indices
-                    fluid.vy.data[i + nghx, j + nghy, k + nghz] = 0.0
-                    fluid.vz.data[i + nghx, j + nghy, k + nghz] = 0.0
-
-                    # Azimuthal velocity (Keplerian) - WITHOUT sin(theta) factor!
-                    # FARGO3D: v1[l] = omega*r = sqrt(GM/r)
-                    v_phi = r * omega_k
-
-                    # Pressure support correction
-                    # FARGO3D: v1[l] *= sqrt(pow(sin(Zmed(k)),-2.*FLARINGINDEX)-(beta+xi)*h*h)
+                
+                # Azimuthal velocity
+                v_phi = r * omega_k
+                
+                # Pressure support correction
+                if sin_theta > 0:
                     pressure_term = np.power(sin_theta, -2.0 * flaring_index) - (beta + xi) * h * h
                     if pressure_term > 0:
                         v_phi *= np.sqrt(pressure_term)
-
-                    # Subtract frame rotation
-                    # FARGO3D: v1[l] -= OMEGAFRAME*r*sin(Zmed(k))
-                    v_phi -= omega_frame * r * sin_theta
-
-                    fluid.vx.data[i + nghx, j + nghy, k + nghz] = v_phi
-
-                    # Density profile
-                    if flaring_index != 0.0:
-                        rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
-                        rho = rho_base * np.power(r / R0, -xi)
-                        sin_theta_power = -xi - beta
-                        if sin_theta > 0:
-                            rho *= np.power(sin_theta, sin_theta_power)
-                        sin_theta_inv = np.power(sin_theta, -2.0 * flaring_index)
-                        if not np.isnan(sin_theta_inv) and not np.isinf(sin_theta_inv):
-                            exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h * h)
-                            exp_factor = np.clip(exp_factor, -700, 700)
-                            rho *= np.exp(exp_factor)
-                    else:
-                        rho = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
-                        rho *= np.power(r / R0, -xi)
-                        if sin_theta > 0 and h > 0:
-                            rho *= np.power(sin_theta, -beta - xi + 1.0 / (h * h))
-
-                    # Ensure density is valid (FARGO3D floor.c uses 1e-11)
-                    if np.isnan(rho) or np.isinf(rho) or rho <= 0:
-                        rho = 1e-11
-
-                    fluid.density.data[i + nghx, j + nghy, k + nghz] = rho
-
-                    # Isothermal equation of state
-                    cs = h * np.sqrt(G * MSTAR / r)
-
+                
+                # Subtract frame rotation
+                v_phi -= omega_frame * r * sin_theta
+                
+                # Density profile
+                if flaring_index != 0.0:
+                    rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+                    rho = rho_base * np.power(r / R0, -xi)
+                    sin_theta_power = -xi - beta
+                    if sin_theta > 0:
+                        rho *= np.power(sin_theta, sin_theta_power)
+                    sin_theta_inv = np.power(sin_theta, -2.0 * flaring_index) if sin_theta > 0 else 0
+                    if not np.isnan(sin_theta_inv) and not np.isinf(sin_theta_inv):
+                        exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h * h)
+                        exp_factor = np.clip(exp_factor, -700, 700)
+                        rho *= np.exp(exp_factor)
+                else:
+                    rho = sigma0 / np.sqrt(2.0 * np.pi) / (R0 * aspect_ratio)
+                    rho *= np.power(r / R0, -xi)
+                    if sin_theta > 0 and h > 0:
+                        rho *= np.power(sin_theta, -beta - xi + 1.0 / (h * h))
+                
+                # Floor density
+                if np.isnan(rho) or np.isinf(rho) or rho <= 0:
+                    rho = 1e-11
+                
+                # Sound speed
+                cs = h * np.sqrt(G * MSTAR / r)
+                
+                # Assign to ALL cells in X direction
+                for i in range(nx_tot):
+                    fluid.density.data[i, j, k] = rho
+                    fluid.vx.data[i, j, k] = v_phi
+                    fluid.vy.data[i, j, k] = 0.0
+                    fluid.vz.data[i, j, k] = 0.0
+                    
                     if fluid.energy is not None:
-                        fluid.energy.data[i + nghx, j + nghy, k + nghz] = cs
+                        if adiabatic:
+                            fluid.energy.data[i, j, k] = cs * cs * rho / (gamma - 1.0)
+                        else:
+                            fluid.energy.data[i, j, k] = cs
 
-    # IMPORTANT: Copy velocities to temp fields after initialization
-    # The FARGO algorithm uses vx_temp for the updated velocity after Sources
+    # Copy velocities to temp fields after initialization
     for fluid in sim.fluids:
         fluid.copy_velocities_to_temp()
 
     print("  P3DISO disk initialized successfully!")
 
 
-def p3diso_simulation(resume_from: str = None, output_dir: str = None):
+def get_boundary_config() -> Dict[str, Dict[str, str]]:
+    """
+    Get the p3diso boundary conditions as a dictionary.
+
+    This must match the reference FARGO3D setup file:
+    `fargo3d/setups/p3diso/p3diso.bound`
+    
+    Returns:
+        Dictionary mapping fields to their boundary conditions
+    """
+    return {
+        'Density': {
+            'Ymin': 'KEPLERIAN3DSPHDENSRAD',
+            'Ymax': 'KEPLERIAN3DSPHDENSRAD',
+            'Zmin': 'KEPLERIAN3DSPHDENSCOL',
+            'Zmax': 'SYMMETRIC',
+        },
+        'Vx': {
+            'Ymin': 'KEPLERIAN3DSPHVAZIMRAD',
+            'Ymax': 'KEPLERIAN3DSPHVAZIMRAD',
+            'Zmin': 'KEPLERIAN3DSPHVAZIMCOL',
+            'Zmax': 'SYMMETRIC',
+        },
+        'Vy': {
+            'Ymin': 'ANTISYMMETRIC',
+            'Ymax': 'ANTISYMMETRIC',
+            'Zmin': 'SYMMETRIC',
+            'Zmax': 'SYMMETRIC',
+        },
+        'Vz': {
+            'Ymin': 'SYMMETRIC',
+            'Ymax': 'SYMMETRIC',
+            'Zmin': 'ANTISYMMETRIC',
+            'Zmax': 'ANTISYMMETRIC',
+        },
+    }
+
+
+def apply_boundary_config(sim: Simulation):
+    """
+    Apply boundary conditions from dictionary to simulation.
+    
+    Args:
+        sim: Simulation object
+    """
+    bound_config = get_boundary_config()
+    
+    # Map field names to parameter keys
+    field_mapping = {
+        'Density': 'DENS',
+        'Vx': 'VX',
+        'Vy': 'VY',
+        'Vz': 'VZ',
+    }
+    boundary_mapping = {
+        'Ymin': 'INNER_BC',
+        'Ymax': 'OUTER_BC',
+        'Zmin': 'ZMIN_BC',
+        'Zmax': 'ZMAX_BC',
+    }
+    
+    for field_name, boundaries in bound_config.items():
+        if field_name in field_mapping:
+            field_key = field_mapping[field_name]
+            for bound_name, bound_type in boundaries.items():
+                if bound_name in boundary_mapping:
+                    param_key = f"{field_key}_{boundary_mapping[bound_name]}"
+                    sim.params.set(param_key, bound_type)
+    
+    print("  Boundary conditions applied from configuration")
+
+
+def p3diso_simulation(
+    resume_from: str = None, 
+    output_dir: str = None, 
+    adiabatic: bool = False,
+    config: Dict[str, Any] = None,
+):
     """
     Run the p3diso simulation with HDF5 output.
 
-    This is a 3D locally isothermal disk simulation in spherical coordinates
+    This is a 3D disk simulation in spherical coordinates
     with a SuperEarth planet. Each output snapshot is written to a separate
     HDF5 file (output00000.h5, output00001.h5, etc.).
 
     Args:
-        resume_from: Path to output directory to resume from (e.g., "outputs/p3diso/output0005")
-        output_dir: Output directory for HDF5 files (default: outputs/p3diso)
+        resume_from: Path to output directory to resume from
+        output_dir: Output directory for HDF5 files (default: from config)
+        adiabatic: If True, use adiabatic equation of state
+        config: Configuration dictionary (default: get_p3diso_config())
     """
     print("=" * 60)
     print("FARGO3D Python - P3DISO Simulation")
-    print("3D Locally Isothermal Disk with Planet")
+    eos_type = "Adiabatic" if adiabatic else "Locally Isothermal"
+    print(f"3D {eos_type} Disk with Planet")
     print("Output format: HDF5 files (one per snapshot)")
     print("=" * 60)
 
@@ -494,39 +673,36 @@ def p3diso_simulation(resume_from: str = None, output_dir: str = None):
         use_gpu = False
         print("\nPyTorch not available, using CPU")
 
-    # Create parameter file
-    param_file = "p3diso.par"
-    create_p3diso_param_file(param_file)
-    print(f"\nCreated parameter file: {param_file}")
+    # Get configuration
+    if config is None:
+        config = get_p3diso_config()
+    
+    # Override output directory if specified
+    if output_dir is not None:
+        config['OUTPUTDIR'] = output_dir
 
-    # Create planet configuration directory and file
-    os.makedirs("planets", exist_ok=True)
-    planet_config = "planets/SuperEarth.cfg"
-    create_planet_config(planet_config)
-    print(f"Created planet config: {planet_config}")
-
-    # Set default output directory
-    if output_dir is None:
-        output_dir = "outputs/p3diso"
-
-    # Create HDF5 simulation with GPU support and optional resume
+    # Create HDF5 simulation with configuration
     print("\nInitializing simulation...")
     sim = HDF5Simulation(
-        param_file=param_file,
-        setup_name="p3diso",
+        config=config,
+        setup_name=config.get('SETUP', 'p3diso'),
         use_gpu=use_gpu,
         resume_from=resume_from,
-        output_dir=output_dir
+        output_dir=config.get('OUTPUTDIR', 'outputs/p3diso')
     )
 
     # Configure for spherical coordinates
     sim.coordinate_system = CoordinateSystem.SPHERICAL
+    
+    # Apply boundary conditions from dictionary
+    apply_boundary_config(sim)
 
-    # Initialize conditions (skip if resuming from saved state)
-    if resume_from is None:
-        print("\nInitializing disk conditions...")
-        init_p3diso_conditions(sim)
-    else:
+    # FARGO3D calls the setup-specific CondInit() from the main loop setup
+    # path exactly once. Mirror that by installing the p3diso initializer as
+    # the simulation's init_conditions hook instead of running it eagerly here.
+    sim.init_conditions = lambda: init_p3diso_conditions(sim, adiabatic)
+
+    if resume_from is not None:
         print(f"\nResuming from: {resume_from}")
         print(f"  Starting at timestep: {sim.time_info.timestep}")
         print(f"  Physical time: {sim.time_info.physical_time:.4f}")
@@ -536,13 +712,13 @@ def p3diso_simulation(resume_from: str = None, output_dir: str = None):
     print(f"  Total steps: {sim.params.get('NTOT', 10001)}")
     print(f"  Output interval: {sim.params.get('NINTERM', 10)} steps")
     print(f"  Time step: {sim.params.get('DT', 0.314159265359)}")
-    print(f"  Output directory: {output_dir}")
+    print(f"  Output directory: {config.get('OUTPUTDIR', 'outputs/p3diso')}")
 
     sim.run()
 
     print("\n" + "=" * 60)
     print("Simulation complete!")
-    print(f"HDF5 outputs in: {output_dir}")
+    print(f"HDF5 outputs in: {config.get('OUTPUTDIR', 'outputs/p3diso')}")
     print("=" * 60)
 
 
@@ -550,10 +726,8 @@ def p3diso_analysis(output_dir: str = None):
     """
     Analyze the p3diso simulation results from HDF5 files.
 
-    Demonstrates how to read and visualize the output.
-
     Args:
-        output_dir: Output directory containing HDF5 files (default: outputs/p3diso)
+        output_dir: Output directory containing HDF5 files
     """
     print("\n" + "=" * 60)
     print("P3DISO Analysis (HDF5)")
@@ -600,12 +774,6 @@ def p3diso_analysis(output_dir: str = None):
         grid = f['grid']
         print(f"Dimensions: nx={grid.attrs['nx']}, ny={grid.attrs['ny']}, nz={grid.attrs['nz']}")
 
-        # Print parameters
-        print("\n--- Parameters ---")
-        params = f['parameters']
-        for key in params.attrs.keys():
-            print(f"  {key}: {params.attrs[key]}")
-
         # Print fluid info
         print("\n--- Fluids ---")
         for fluid_name in f.keys():
@@ -621,44 +789,28 @@ def p3diso_analysis(output_dir: str = None):
             print(f"  Density max: {np.max(density):.6e}")
             print(f"  Density mean: {np.mean(density):.6e}")
 
-    # Read the last file for final state
-    if len(h5_files) > 1:
-        last_file = os.path.join(output_dir, h5_files[-1])
-        print(f"\nReading: {last_file}")
-
-        with h5py.File(last_file, 'r') as f:
-            print("\n--- Final State ---")
-            print(f"Timestep: {f.attrs.get('timestep', 'N/A')}")
-            print(f"Physical time: {f.attrs.get('physical_time', 'N/A')}")
-
-            for fluid_name in f.keys():
-                if fluid_name in ('grid', 'parameters'):
-                    continue
-                fluid_group = f[fluid_name]
-                density = fluid_group['density'][()]
-                print(f"\nFluid: {fluid_name}")
-                print(f"  Density min: {np.min(density):.6e}")
-                print(f"  Density max: {np.max(density):.6e}")
-                print(f"  Density mean: {np.mean(density):.6e}")
-
     print("\nAnalysis complete!")
-    print(f"Files analyzed: {len(h5_files)}")
 
 
-def p3diso_quick_test(resume_from: str = None, output_dir: str = None):
+def p3diso_quick_test(
+    resume_from: str = None, 
+    output_dir: str = None, 
+    adiabatic: bool = False,
+    config: Dict[str, Any] = None,
+):
     """
     Run a quick test version of p3diso with reduced resolution.
 
-    Useful for testing the setup without running a full simulation.
-    Each output snapshot is written to a separate HDF5 file.
-
     Args:
-        resume_from: Path to output directory to resume from (e.g., "outputs/p3diso_test/output0005")
-        output_dir: Output directory for HDF5 files (default: outputs/p3diso_test)
+        resume_from: Path to output directory to resume from
+        output_dir: Output directory for HDF5 files
+        adiabatic: If True, use adiabatic equation of state
+        config: Configuration dictionary (default: get_p3diso_test_config())
     """
     print("=" * 60)
     print("FARGO3D Python - P3DISO Quick Test")
-    print("Reduced resolution for testing")
+    eos_type = "Adiabatic" if adiabatic else "Locally Isothermal"
+    print(f"3D {eos_type} Disk - Reduced resolution for testing")
     print("Output format: HDF5 files (one per snapshot)")
     print("=" * 60)
 
@@ -680,92 +832,41 @@ def p3diso_quick_test(resume_from: str = None, output_dir: str = None):
         use_gpu = False
         print("\nPyTorch not available, using CPU")
 
-    # Create a reduced parameter file
-    content = """# P3DISO quick test parameters
-Setup                   p3diso
+    # Get test configuration
+    if config is None:
+        config = get_p3diso_test_config()
+    
+    # Override output directory if specified
+    if output_dir is not None:
+        config['OUTPUTDIR'] = output_dir
 
-### Disk parameters
-AspectRatio             0.05
-Sigma0                  6.3661977237e-4
-Nu                      1.0e-5
-SigmaSlope              1.0
-FlaringIndex            0.5
-
-### Planet parameters
-PlanetConfig            planets/SuperEarth.cfg
-ThicknessSmoothing      0.1
-
-### Numerical method parameters
-Disk                    YES
-OmegaFrame              1.0
-Frame                   F
-IndirectTerm            No
-
-### Boundary conditions
-InnerBoundary           open
-OuterBoundary           open
-ZminBoundary            reflecting
-ZmaxBoundary            reflecting
-
-### Mesh parameters (reduced for quick test)
-Nx                      32
-Ny                      24
-Nz                      8
-Ymin                    0.6
-Ymax                    1.5
-Zmin                    1.4207963267948966
-Zmax                    1.5707963267948966
-Xmin                    -3.141592653589793
-Xmax                    3.141592653589793
-
-### Output control parameters
-Ntot                    100
-Ninterm                 10
-DT                      0.314159265359
-OutputDir               outputs/p3diso_test
-
-Field                   gasdens
-"""
-    param_file = "p3diso_test.par"
-    with open(param_file, 'w') as f:
-        f.write(content)
-
-    # Create planet configuration directory and file
-    os.makedirs("planets", exist_ok=True)
-    planet_config = "planets/SuperEarth.cfg"
-    if not os.path.exists(planet_config):
-        create_planet_config(planet_config)
-
-    # Set default output directory
-    if output_dir is None:
-        output_dir = "outputs/p3diso_test"
-
-    # Create and run HDF5 simulation with GPU support
+    # Create and run HDF5 simulation
     print("\nInitializing quick test simulation...")
     sim = HDF5Simulation(
-        param_file=param_file,
-        setup_name="p3diso_test",
+        config=config,
+        setup_name=config.get('SETUP', 'p3diso_test'),
         use_gpu=use_gpu,
         resume_from=resume_from,
-        output_dir=output_dir
+        output_dir=config.get('OUTPUTDIR', 'outputs/p3diso_test')
     )
     sim.coordinate_system = CoordinateSystem.SPHERICAL
+    
+    # Apply boundary conditions
+    apply_boundary_config(sim)
 
-    # Initialize conditions (skip if resuming from saved state)
-    if resume_from is None:
-        print("\nInitializing disk...")
-        init_p3diso_conditions(sim)
-    else:
+    sim.init_conditions = lambda: init_p3diso_conditions(sim, adiabatic)
+
+    if resume_from is not None:
         print(f"\nResuming from: {resume_from}")
         print(f"  Starting at timestep: {sim.time_info.timestep}")
         print(f"  Physical time: {sim.time_info.physical_time:.4f}")
 
     print("\nRunning quick test...")
-    print(f"Output directory: {output_dir}")
+    print(f"Output directory: {config.get('OUTPUTDIR', 'outputs/p3diso_test')}")
     sim.run()
 
     print("\nQuick test complete!")
-    print(f"HDF5 outputs in: {output_dir}")
+    print(f"HDF5 outputs in: {config.get('OUTPUTDIR', 'outputs/p3diso_test')}")
 
 
 if __name__ == "__main__":
@@ -786,7 +887,7 @@ if __name__ == "__main__":
         "--resume",
         type=str,
         default=None,
-        help="Resume from output directory (e.g., outputs/p3diso/output0005)"
+        help="Resume from HDF5 file (e.g., outputs/p3diso/output00008.h5)"
     )
     parser.add_argument(
         "--output-dir",
@@ -794,13 +895,18 @@ if __name__ == "__main__":
         default=None,
         help="Output directory for HDF5 files (default: outputs/p3diso)"
     )
+    parser.add_argument(
+        "--adiabatic",
+        action="store_true",
+        help="Use adiabatic equation of state instead of locally isothermal"
+    )
 
     args = parser.parse_args()
 
     if args.analysis:
         p3diso_analysis(args.output_dir)
     elif args.test:
-        p3diso_quick_test(args.resume, args.output_dir)
+        p3diso_quick_test(args.resume, args.output_dir, args.adiabatic)
     else:
         # Run full simulation
-        p3diso_simulation(args.resume, args.output_dir)
+        p3diso_simulation(args.resume, args.output_dir, args.adiabatic)

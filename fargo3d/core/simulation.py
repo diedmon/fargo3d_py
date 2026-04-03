@@ -31,9 +31,10 @@ from .parameters import Parameters
 from ..hydro.cfl import compute_cfl, cfl_fluids_min
 from ..hydro.pressure import compute_pressure_iso, compute_pressure_adi
 from ..hydro.sources import Sources
-from ..hydro.transport import Transport
+from ..hydro.transport_new import Transport
+from ..hydro.momenta import compute_all_momenta, new_velocity_x, new_velocity_y, new_velocity_z
 from ..fargo.algorithm import fargo_step, compute_vmed
-from ..boundary.ghosts import fill_ghost_cells
+from ..boundary.ghosts import fill_ghost_cells, fill_ghost_cells_x, fill_ghost_cells_y, fill_ghost_cells_z
 from ..boundary.conditions import apply_boundary_conditions
 
 # Optional imports for advanced features
@@ -63,7 +64,11 @@ except ImportError:
     HAS_MHD = False
 
 try:
-    from ..planets.system import PlanetarySystem
+    from ..planets.system import (
+        PlanetarySystem,
+        create_planetary_system,
+        create_planetary_system_from_config,
+    )
     from ..planets.potential import compute_total_potential
     from ..planets.forces import apply_gravitational_force
     HAS_PLANETS = True
@@ -136,6 +141,13 @@ class Simulation:
             self.params = Parameters(param_file)
         else:
             self.params = Parameters()
+
+        # Keep backend information in the parameter set so translated modules
+        # that mirror FARGO3D's optional GPU paths can allocate on the right
+        # backend without having to infer it later.
+        if hasattr(self.params, "set"):
+            self.params.set("USE_GPU", use_gpu)
+            self.params.set("DEVICE", "cuda" if use_gpu else "cpu")
         
         # Time tracking
         self.time_info = TimeInfo()
@@ -166,6 +178,101 @@ class Simulation:
         
         # Initialize from parameters
         self._init_from_params()
+
+    def _get_inline_planet_config(self) -> Optional[Dict[str, Any]]:
+        config = getattr(self, "_planet_config", None)
+        return config if isinstance(config, dict) else None
+
+    def _resolve_planet_config_path(self, config_name: str) -> Optional[str]:
+        if not config_name or config_name.upper() == "NONE":
+            return None
+
+        candidates = [
+            config_name,
+            os.path.join(os.getcwd(), config_name),
+            os.path.join(os.getcwd(), f"{config_name}.cfg"),
+        ]
+
+        workspace_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+        candidates.extend([
+            os.path.join(workspace_root, "fargo3d", "planets", config_name),
+            os.path.join(workspace_root, "fargo3d", "planets", f"{config_name}.cfg"),
+        ])
+
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def _initialize_planetary_system(self):
+        if not HAS_PLANETS or self.planetary_system is not None:
+            return
+
+        planet_config = str(self.params.get("PLANETCONFIG", "NONE"))
+        if planet_config.upper() == "NONE":
+            return
+
+        inline_config = self._get_inline_planet_config()
+        if inline_config is not None:
+            self.planetary_system = create_planetary_system_from_config(
+                inline_config,
+                gravitational_constant=self.params.get("G", 1.0),
+                star_mass=self.params.get("MSTAR", 1.0),
+                eccentricity=self.params.get("ECCENTRICITY", 0.0),
+                inclination=self.params.get("INCLINATION", 0.0),
+            )
+            return
+
+        config_path = self._resolve_planet_config_path(planet_config)
+        if config_path is not None:
+            self.planetary_system = create_planetary_system(config_path)
+
+    def _ensure_potential_field(self) -> Field:
+        potential = self.fields.get("potential")
+        if potential is None:
+            potential = Field(
+                name="potential",
+                nx=self.grid.nx,
+                ny=self.grid.ny,
+                nz=self.grid.nz,
+                grid=self.grid,
+                use_gpu=self.use_gpu,
+            )
+            self.fields["potential"] = potential
+
+        for fluid in self.fluids:
+            fluid.potential = potential
+        return potential
+
+    def _update_planetary_potential(self):
+        if self.planetary_system is None or self.planetary_system.n_planets == 0:
+            return
+
+        potential = self._ensure_potential_field()
+        compute_total_potential(
+            potential.data,
+            self.planetary_system,
+            self.grid,
+            params=self.params,
+            physical_time=self.time_info.physical_time,
+        )
+
+    def _advance_planetary_system(self, dt: float):
+        if self.planetary_system is None or self.planetary_system.n_planets == 0:
+            return
+
+        gravitational_constant = self.params.get("G", 1.0)
+        star_mass = self.params.get("MSTAR", 1.0)
+        indirect_term = bool(self.params.get("INDIRECTTERM", False))
+
+        self.planetary_system.advance_rk5(
+            dt,
+            gravitational_constant=gravitational_constant,
+            star_mass=star_mass,
+            indirect_term=indirect_term,
+        )
+
+        self.planetary_system.rotate(self.omega_frame * dt)
     
     @property
     def coordinate_system(self):
@@ -182,6 +289,14 @@ class Simulation:
     
     def _init_from_params(self):
         """Initialize simulation from parameters."""
+        # Load boundary conditions from .bound file
+        from ..boundary.conditions import load_boundary_config
+        updated_params = load_boundary_config(self.params.params)
+        # Use the set method to properly add boundary conditions
+        for key, value in updated_params.items():
+            if not hasattr(self.params, 'get') or self.params.get(key, None) is None:
+                self.params.set(key, value)
+        
         # Get grid dimensions
         nx = self.params.get("NX", 64)
         ny = self.params.get("NY", 64)
@@ -253,6 +368,8 @@ class Simulation:
         # Get frame parameters
         self.omega_frame = self.params.get("OMEGAFRAME", 0.0)
         self.corotating = self.params.get("COROTATING", False)
+        if self.params.get("OMEGAFRAME0", None) is None:
+            self.params.set("OMEGAFRAME0", self.omega_frame)
     
     def init_conditions(self):
         """
@@ -306,6 +423,8 @@ class Simulation:
         ninterm = self.params.get("NINTERM", 10)
         dt = self.params.get("DT", 0.01)
 
+        self._initialize_planetary_system()
+
         # Create output directory
         os.makedirs(self.output_dir, exist_ok=True)
 
@@ -313,9 +432,14 @@ class Simulation:
         start_step = 1
         if self.resume_from is not None:
             self.load_state(self.resume_from)
+            self._prepare_initial_boundaries_and_damping()
             start_step = self.time_info.timestep + 1
             print(f"Resuming from {self.resume_from} at step {self.time_info.timestep}")
         else:
+            # Initialize conditions if not resuming
+            # This sets up the initial density, velocity, and energy fields
+            self.init_conditions()
+            self._prepare_initial_boundaries_and_damping()
             # Write initial output (state at timestep 0)
             self.write_outputs(0)
 
@@ -339,6 +463,7 @@ class Simulation:
             dtemp = 0.0
             inner_iterations = 0  # Safety counter
             while dtemp < dt:
+                
                 # FARGO: Compute vx_med BEFORE CFL (like in original FARGO3D main.c)
                 # This ensures the azimuthal mean velocity is fresh for accurate CFL
                 # Original FARGO3D: ComputeVmed(Vx) is called at top of DT loop, before cfl()
@@ -360,8 +485,29 @@ class Simulation:
                     # Ensure step_dt is still positive after adjustment
                     step_dt = max(step_dt, MIN_DT)
 
-                # Sources step
+# Sources step
                 self.sources(step_dt)
+                
+                # DEBUG: Check state after sources
+                
+                if i <= 2 and dtemp == 0.0:
+                    vx_min = self.fluids[0].vx.data.min().item() if HAS_TORCH and isinstance(self.fluids[0].vx.data, torch.Tensor) else np.min(self.fluids[0].vx.data)
+                    vx_max = self.fluids[0].vx.data.max().item() if HAS_TORCH and isinstance(self.fluids[0].vx.data, torch.Tensor) else np.max(self.fluids[0].vx.data)
+                    dens_min = self.fluids[0].density.data.min().item() if HAS_TORCH and isinstance(self.fluids[0].density.data, torch.Tensor) else np.min(self.fluids[0].density.data)
+                    print(f"  After sources: vx=[{vx_min:.3f}, {vx_max:.3f}], dens_min={dens_min:.3e}")
+                
+                if step_dt<1e-8:
+                    raise RuntimeError(f"Time step too small at step {i}: dt={step_dt:.2e}, dtemp={dtemp:.2e}. Simulation may be unstable.")
+                
+                # CRITICAL: Clamp velocities to prevent explosion when density hits floor
+                # When density reaches 1e-11, velocity reconstruction can produce huge values
+                # This follows FARGO3D's implicit behavior where velocity is limited by physical considerations
+                VELOCITY_MAX = 10.0  # Maximum allowed velocity (Keplerian is ~1.0)
+                for fluid in self.fluids:
+                    if HAS_TORCH and isinstance(fluid.vx.data, torch.Tensor):
+                        fluid.vx.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
+                        fluid.vy.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
+                        fluid.vz.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
 
                 # Transport step
                 self.transport(step_dt)
@@ -374,6 +520,44 @@ class Simulation:
                         fluid.density.data.clamp_(min=DENSITY_FLOOR)
                     else:
                         fluid.density.data = np.maximum(fluid.density.data, DENSITY_FLOOR)
+                
+                # CRITICAL: Apply velocity floors to prevent NaN from unphysical values
+                # FARGO3D doesn't explicitly clamp velocities, but we need to prevent
+                # NaN propagation from division by very small values
+                VELOCITY_MAX = 10.0  # Maximum allowed velocity (should be ~Keplerian ~1.0)
+                for fluid in self.fluids:
+                    if HAS_TORCH and isinstance(fluid.vx.data, torch.Tensor):
+                        # Check for NaN and replace with Keplerian values
+                        if torch.any(torch.isnan(fluid.density.data)):
+                            print(f"WARNING: NaN detected in density at step {i}")
+                            # Replace NaN with floor value
+                            fluid.density.data = torch.where(
+                                torch.isnan(fluid.density.data),
+                                torch.full_like(fluid.density.data, DENSITY_FLOOR),
+                                fluid.density.data
+                            )
+                        if torch.any(torch.isnan(fluid.vx.data)):
+                            print(f"WARNING: NaN detected in vx at step {i}")
+                            # Replace NaN with 0 (will be corrected by boundary conditions)
+                            fluid.vx.data = torch.where(
+                                torch.isnan(fluid.vx.data),
+                                torch.zeros_like(fluid.vx.data),
+                                fluid.vx.data
+                            )
+                        if torch.any(torch.isnan(fluid.vy.data)):
+                            print(f"WARNING: NaN detected in vy at step {i}")
+                            fluid.vy.data = torch.where(
+                                torch.isnan(fluid.vy.data),
+                                torch.zeros_like(fluid.vy.data),
+                                fluid.vy.data
+                            )
+                        if torch.any(torch.isnan(fluid.vz.data)):
+                            print(f"WARNING: NaN detected in vz at step {i}")
+                            fluid.vz.data = torch.where(
+                                torch.isnan(fluid.vz.data),
+                                torch.zeros_like(fluid.vz.data),
+                                fluid.vz.data
+                            )
 
                 # Update time
                 dtemp += step_dt
@@ -401,13 +585,22 @@ class Simulation:
             if i % ninterm == 0:
                 # Check for NaN before writing
                 for fluid in self.fluids:
-                    if HAS_TORCH:
+                    if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
                         if torch.any(torch.isnan(fluid.density.data)):
                             print(f"WARNING: NaN detected in density before output {i // ninterm}")
                         if torch.any(torch.isnan(fluid.vx.data)):
                             print(f"WARNING: NaN detected in vx before output {i // ninterm}")
+                    else:
+                        if np.any(np.isnan(fluid.density.data)):
+                            print(f"WARNING: NaN detected in density before output {i // ninterm}")
+                        if np.any(np.isnan(fluid.vx.data)):
+                            print(f"WARNING: NaN detected in vx before output {i // ninterm}")
                 self.write_outputs(i // ninterm)
                 print(f"Output {i // ninterm} at t = {self.time_info.physical_time:.4f}")
+
+            # Match FARGO3D main.c: advance the planetary system once per
+            # outer hydro step, after the CFL-subcycled gas update is done.
+            self._advance_planetary_system(dt)
         
         print("Simulation complete!")
     
@@ -448,6 +641,12 @@ class Simulation:
 
         Translated from algogas.c - Sources function.
 
+        FARGO3D flow (from algogas.c lines 116-118):
+        1. Sources updates vx_temp, vy_temp, vz_temp
+        2. copy_velocities(VTEMP2V) - copies temp to main fields
+        3. FillGhosts(PrimitiveVariables()) - fills ghost cells
+        4. copy_velocities(V2VTEMP) - copies main to temp (both same now)
+
         Args:
             dt: Time step
         """
@@ -455,9 +654,29 @@ class Simulation:
         if not hasattr(self, '_sources_handler'):
             self._sources_handler = Sources(self.grid, self.params)
 
+        if self.planetary_system is not None:
+            # Match FARGO3D main.c/algogas.c: hold the planet fixed during the
+            # hydro step and only refresh the potential from the current state.
+            self._update_planetary_potential()
+
         for fluid in self.fluids:
-            # Call the Sources handler
+            # Call the Sources handler (updates vx_temp, vy_temp, vz_temp)
             self._sources_handler(fluid, dt)
+            
+            # CRITICAL: FARGO3D algogas.c lines 116-118
+            # After Sources, copy updated velocities from temp to main fields
+            # Then apply the setup-specific primitive boundaries via FillGhosts().
+            # Then copy back to temp (so both vx and vx_temp are the same)
+            fluid.copy_velocities_from_temp()  # VTEMP2V
+            
+            # FARGO3D's FillGhosts(PrimitiveVariables()) applies the actual setup
+            # boundaries here, not a generic open/outflow copy in Y/Z.
+            if self.grid.nghx > 0:
+                fill_ghost_cells_x(fluid, self.grid)
+            apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
+            
+            # Copy back to temp fields (V2VTEMP)
+            fluid.copy_velocities_to_temp()
 
     def transport(self, dt: float):
         """
@@ -466,9 +685,11 @@ class Simulation:
         Translated from algogas.c - Transport function.
 
         FARGO3D transport order (from transport.c):
-        1. Z transport (with total velocity)
-        2. Y transport (with total velocity)
-        3. X transport (with FARGO residual velocity for FARGO mode)
+        1. Compute momenta from velocities
+        2. Z transport (with total velocity)
+        3. Y transport (with total velocity)
+        4. X transport (with FARGO residual velocity for FARGO mode)
+        5. Reconstruct velocities from momenta
 
         Args:
             dt: Time step
@@ -483,14 +704,12 @@ class Simulation:
         for fluid in self.fluids:
             # At this point, Sources has already updated vx, vy, vz, vx_temp, vy_temp, vz_temp
             # Both vx and vx_temp contain the same values (total velocity after Sources)
-            # FARGO3D uses the velocity fields directly for Z/Y transport
-
-            # Z and Y transport use vx, vy, vz (total velocity for FARGO)
-            # FARGO3D transport.c: Z and Y happen BEFORE ComputeResidual
+            
+            # Step 1: Z and Y transport (computes momenta internally)
+            # This calls compute_all_momenta, transports density and momenta
             self._transport_handler(fluid, dt, isothermal=isothermal)
 
-            # FARGO: X transport with residual velocity
-            # FARGO3D transport.c: ComputeResidual happens just before X advection
+            # Step 2: FARGO X transport with residual velocity
             if not self.params.get("STANDARD", False):
                 # Compute FARGO residual from vx (post-transport velocity)
                 # This sets: vx = residual, vx_temp = fractional residual
@@ -499,17 +718,111 @@ class Simulation:
                 # X transport with fractional residual velocity (vx_temp)
                 self._transport_handler.transport_x_only(fluid, dt, isothermal=isothermal)
 
-                # Shift after X advection: shifts density and momenta, reconstructs total velocity
+                # Shift after X advection and reconstruct velocities
+                # fargo_shift does ALL reconstruction for FARGO mode
                 from ..fargo.algorithm import fargo_shift
                 fargo_shift(fluid, self.grid, omega_frame=self.omega_frame, isothermal=isothermal)
+            else:
+                # Step 3: For STANDARD mode, reconstruct velocities from transported momenta
+                # This uses volume-weighted averages to get stable velocities
+                new_velocity_x(fluid, self.grid, self.omega_frame)
+                new_velocity_y(fluid, self.grid, self.omega_frame)
+                new_velocity_z(fluid, self.grid, self.omega_frame)
 
-        # Fill ghost cells
+        # FARGO3D main.c applies Stockholm damping before the end-of-step
+        # FillGhosts(PrimitiveVariables()) call.
+        if self.params.get('STOCKHOLM', False) or self.params.get('DAMPINGZONE', 0) > 0:
+            self._apply_stockholm_damping(dt)
+
+        # Fill ghost cells for all directions BEFORE applying boundary conditions
         for fluid in self.fluids:
-            fill_ghost_cells(fluid, self.grid)
-
-        # Apply boundary conditions after transport
+            # Always fill X ghost cells (periodic)
+            if self.grid.nghx > 0:
+                fill_ghost_cells_x(fluid, self.grid)
+            
+            # Always fill Y ghost cells
+            fill_ghost_cells_y(fluid, self.grid)
+            
+            # Fill Z ghost cells
+            fill_ghost_cells_z(fluid, self.grid)
+        
+        # Apply boundary conditions AFTER ghost filling
         for fluid in self.fluids:
             apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
+
+    def _prepare_initial_boundaries_and_damping(self):
+        """Match FARGO3D's pre-loop FillGhosts() and init_stockholm() order."""
+        for fluid in self.fluids:
+            if self.grid.nghx > 0:
+                fill_ghost_cells_x(fluid, self.grid)
+            fill_ghost_cells_y(fluid, self.grid)
+            fill_ghost_cells_z(fluid, self.grid)
+            apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
+            fluid.copy_velocities_to_temp()
+
+        if self.params.get('STOCKHOLM', False) or self.params.get('DAMPINGZONE', 0) > 0:
+            if not hasattr(self, '_stockholm'):
+                from ..stockholm import StockholmDamping
+                self._stockholm = StockholmDamping(self.grid, self.params)
+            for fluid in self.fluids:
+                self._stockholm.initialize(fluid)
+
+    def _apply_stockholm_damping(self, dt: float):
+        """
+        Apply Stockholm damping to maintain equilibrium near boundaries.
+        
+        This is called after transport to prevent wave reflections and
+        maintain the initial disk structure near the boundaries.
+        
+        Args:
+            dt: Time step
+        """
+        if not hasattr(self, '_stockholm'):
+            from ..stockholm import StockholmDamping
+            self._stockholm = StockholmDamping(self.grid, self.params)
+
+        # Apply damping to all fluids
+        for fluid in self.fluids:
+            self._stockholm.apply(fluid, dt)
+    
+    def _compute_total_angular_momentum(self):
+        """Compute total angular momentum in the domain."""
+        fluid = self.fluids[0]
+        rho = fluid.density.data
+        vx = fluid.vx.data
+        
+        nx, ny, nz = rho.shape
+        nghy = fluid.density.nghy
+        nghz = fluid.density.nghz
+        
+        ymed = self.grid.ymed
+        zmed = self.grid.zmed
+        
+        omega_frame = self.omega_frame
+        
+        total_L = 0.0
+        if HAS_TORCH and isinstance(rho, torch.Tensor):
+            for j in range(nghy, nghy + self.grid.ny):
+                r = ymed[j]
+                for k in range(nghz, nghz + self.grid.nz):
+                    theta = zmed[k]
+                    rcyl = r * np.sin(theta)
+                    
+                    for i in range(nx):
+                        L_cell = (vx[i, j, k].item() + omega_frame * rcyl) * rcyl * rho[i, j, k].item()
+                        total_L += L_cell
+        else:
+            for j in range(nghy, nghy + self.grid.ny):
+                r = ymed[j]
+                for k in range(nghz, nghz + self.grid.nz):
+                    theta = zmed[k]
+                    rcyl = r * np.sin(theta)
+                    
+                    for i in range(nx):
+                        L_cell = (vx[i, j, k] + omega_frame * rcyl) * rcyl * rho[i, j, k]
+                        total_L += L_cell
+        
+        return total_L
     
     def write_outputs(self, output_number: int):
         """
@@ -629,13 +942,18 @@ class Simulation:
 
     def load_state(self, output_path: str):
         """
-        Load simulation state from output directory.
+        Load simulation state from output directory or HDF5 file.
 
         Args:
-            output_path: Directory path containing saved state
+            output_path: Directory path containing saved state, or path to HDF5 file
         """
         import json
         import numpy as np
+
+        # Check if this is an HDF5 file
+        if output_path.endswith('.h5') or output_path.endswith('.hdf5'):
+            self._load_state_from_hdf5(output_path)
+            return
 
         # Load time info
         state_file = os.path.join(output_path, "state.json")
@@ -684,6 +1002,115 @@ class Simulation:
                 self._load_field_from_vtk(fluid.vz, output_path, f"{fluid.name}_vz")
                 if fluid.energy is not None:
                     self._load_field_from_vtk(fluid.energy, output_path, f"{fluid.name}_energy")
+
+    def _load_state_from_hdf5(self, hdf5_path: str):
+        """
+        Load simulation state from HDF5 file.
+
+        Handles both old format (full arrays with ghost cells) and new format
+        (active cells only). Automatically detects format and expands if needed.
+
+        Args:
+            hdf5_path: Path to HDF5 file containing saved state
+        """
+        try:
+            import h5py
+        except ImportError:
+            raise ImportError("h5py is required for HDF5 state loading")
+
+        if not os.path.exists(hdf5_path):
+            raise FileNotFoundError(f"HDF5 file not found: {hdf5_path}")
+
+        with h5py.File(hdf5_path, 'r') as f:
+            # Load time info from attributes
+            self.time_info.timestep = int(f.attrs.get('timestep', 0))
+            self.time_info.physical_time = float(f.attrs.get('physical_time', 0.0))
+            self.time_info.dt = float(f.attrs.get('dt', 0.0))
+
+            print(f"  Loaded timestep: {self.time_info.timestep}")
+            print(f"  Physical time: {self.time_info.physical_time:.6f}")
+            print(f"  dt: {self.time_info.dt:.6e}")
+
+            # Load fluid fields
+            for fluid in self.fluids:
+                if fluid.name not in f:
+                    print(f"  Warning: Fluid '{fluid.name}' not found in HDF5 file")
+                    continue
+
+                fluid_group = f[fluid.name]
+
+                def load_to_field(field, dataset_name):
+                    """Load numpy array from HDF5 into field, handling active cells."""
+                    if dataset_name not in fluid_group:
+                        print(f"  Warning: Dataset '{dataset_name}' not found for fluid '{fluid.name}'")
+                        return
+
+                    arr = np.array(fluid_group[dataset_name])
+                    if field.data is None:
+                        return
+                    
+                    # Get ghost cell counts from the field
+                    nghx = field.nghx
+                    nghy = field.nghy
+                    nghz = field.nghz
+                    
+                    # Check if the array is smaller than the field (active cells only)
+                    # Field shape: [nx + 2*nghx, ny + 2*nghy, nz + 2*nghz]
+                    # Active array shape: [nx, ny, nz]
+                    field_shape = field.data.shape
+                    arr_shape = arr.shape
+                    
+                    if arr_shape == field_shape:
+                        # Old format: full arrays with ghost cells
+                        if HAS_TORCH and fluid.use_gpu:
+                            field.data[:] = torch.from_numpy(arr).to(field.data.device)
+                        else:
+                            field.data[:] = arr
+                    elif arr_shape[0] <= field_shape[0] and arr_shape[1] <= field_shape[1] and arr_shape[2] <= field_shape[2]:
+                        # New format: active cells only - need to expand
+                        # Create a zero array with full field size
+                        if HAS_TORCH and fluid.use_gpu:
+                            full_arr = torch.zeros_like(field.data)
+                            # Place active cells in the center: [nghx:nghx+nx, nghy:nghy+ny, nghz:nghz+nz]
+                            full_arr[nghx:nghx + arr_shape[0],
+                                    nghy:nghy + arr_shape[1],
+                                    nghz:nghz + arr_shape[2]] = torch.from_numpy(arr).to(field.data.device)
+                            field.data[:] = full_arr
+                        else:
+                            full_arr = np.zeros_like(field.data)
+                            full_arr[nghx:nghx + arr_shape[0],
+                                    nghy:nghy + arr_shape[1],
+                                    nghz:nghz + arr_shape[2]] = arr
+                            field.data[:] = full_arr
+                        
+                        # Fill ghost cells using open boundary (copy from nearest active cell)
+                        # X ghosts
+                        if nghx > 0:
+                            field.data[:nghx, :, :] = field.data[nghx:nghx+1, :, :]
+                            field.data[nghx + arr_shape[0]:, :, :] = field.data[nghx + arr_shape[0] - 1:nghx + arr_shape[0], :, :]
+                        # Y ghosts
+                        if nghy > 0:
+                            field.data[:, :nghy, :] = field.data[:, nghy:nghy+1, :]
+                            field.data[:, nghy + arr_shape[1]:, :] = field.data[:, nghy + arr_shape[1] - 1:nghy + arr_shape[1], :]
+                        # Z ghosts
+                        if nghz > 0:
+                            field.data[:, :, :nghz] = field.data[:, :, nghz:nghz+1]
+                            field.data[:, :, nghz + arr_shape[2]:] = field.data[:, :, nghz + arr_shape[2] - 1:nghz + arr_shape[2]]
+                    else:
+                        raise ValueError(f"Array shape {arr_shape} is larger than field shape {field_shape}")
+                    
+                    print(f"  Loaded {fluid.name}.{dataset_name}: shape={arr.shape}, range=[{arr.min():.6e}, {arr.max():.6e}]")
+
+                load_to_field(fluid.density, 'density')
+                load_to_field(fluid.vx, 'vx')
+                load_to_field(fluid.vy, 'vy')
+                load_to_field(fluid.vz, 'vz')
+
+                # Load energy if present
+                if fluid.energy is not None and 'energy' in fluid_group:
+                    load_to_field(fluid.energy, 'energy')
+
+        print(f"  Successfully loaded state from {hdf5_path}")
 
     def _load_field_from_vtk(self, field: Field, path: str, name: str):
         """

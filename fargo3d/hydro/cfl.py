@@ -204,7 +204,10 @@ def compute_cfl(
 
     # cfl5: velocity difference term (for artificial viscosity)
     # FARGO3D: cfl5 = max(|vx[i+1]-vx[i]|/dx, |vy[j+1]-vy[j]|/dy, |vz[k+1]-vz[k]|/dz) * 4*CVNR
-    dvx = torch.abs(vx_shifted - vx) / dx_3d
+    # IMPORTANT: cfl5 uses FULL velocity difference, NOT residual (see FARGO3D cfl.c line 211)
+    # This captures velocity gradients for artificial viscosity
+    vx_full_shifted = torch.roll(vx, -1, dims=0)
+    dvx = torch.abs(vx_full_shifted - vx) / dx_3d
     dvy = torch.abs(vy_shifted - vy) / dy_3d
     dvz = torch.abs(vz_shifted - vz) / dz_3d
     cfl5 = torch.maximum(torch.maximum(dvx, dvy), dvz) * 4.0 * CVNR

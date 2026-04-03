@@ -77,10 +77,14 @@ def fargo_step(
         omega_frame: Frame rotation rate (unused in residual computation)
         isothermal: Whether simulation is isothermal (unused here, used in shift)
     """
-    # Step 1: Compute azimuthal average of post-transport velocity (vx)
-    # FARGO3D calls ComputeVmed AFTER Z and Y transport
-    # vx contains the total velocity after Z and Y transport effects
-    vx_med = compute_vmed(fluid.vx.data, grid)
+    # Step 1: Compute azimuthal average of post-transport velocity from vx_temp.
+    # This matches algogas.c/compute_residual.c, where ComputeVmed(Vx_temp) is
+    # called just before ComputeResidual and Vx_temp is the input total X
+    # velocity that gets split into:
+    # - Vx      -> variable residual
+    # - Vx_temp -> fixed/fractional residual
+    vx_source = fluid.vx_temp.data
+    vx_med = compute_vmed(vx_source, grid)
 
     # Store in fluid's 2D field
     if HAS_TORCH and isinstance(vx_med, torch.Tensor):
@@ -98,45 +102,64 @@ def fargo_step(
     else:
         fluid.nshift = nshift
 
-    # Step 3: Compute residual velocity and store in vx
-    # FARGO3D compute_residual.c line 72: vxr[ll] = vx[ll] - vxmed[ll2D]
-    # vx becomes the variable residual velocity (will be advected)
+    # Step 3: Compute residual velocity and store it in vx while vx_temp keeps
+    # the fixed/fractional residual. This matches compute_residual.c:
+    #   INPUT(Vx_temp); OUTPUT(Vx); OUTPUT(Vx_temp)
     if HAS_TORCH and isinstance(fluid.vx.data, torch.Tensor):
         # Get ghost cell counts
         nghy = getattr(grid, 'nghy', 0)
         nghz = getattr(grid, 'nghz', 0)
         
         # Check if fields have ghost cells
-        vx_has_ghost = (fluid.vx.data.shape[1] > grid.ny) or (fluid.vx.data.shape[2] > grid.nz)
+        vx_has_ghost = (vx_source.shape[1] > grid.ny) or (vx_source.shape[2] > grid.nz)
         vx_med_has_ghost = (vx_med.shape[0] > grid.ny) or (vx_med.shape[1] > grid.nz)
         
-        # Extract active cells from vx_med if needed
-        if vx_med_has_ghost:
-            vx_med_active = vx_med[nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-        else:
-            vx_med_active = vx_med
-        
-        # Compute residual velocity on active cells
-        # vx_residual = vx - vx_med (broadcast vx_med_active to 3D)
-        if vx_has_ghost:
-            vx_active = fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vx_residual_active = vx_active - vx_med_active.view(1, vx_med_active.shape[0], vx_med_active.shape[1])
-            fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_residual_active
-        else:
-            vx_residual = fluid.vx.data - vx_med_active.view(1, vx_med_active.shape[0], vx_med_active.shape[1])
-            fluid.vx.data.copy_(vx_residual)
-        
-        # vx_temp = fractional residual (for X transport)
-        # vx_frac has active cell size [nx, ny, nz], need to copy to full field
-        if vx_has_ghost:
-            # Copy to active cells only
-            fluid.vx_temp.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_frac
-        else:
+        if vx_has_ghost and vx_med_has_ghost:
+            fluid.vx.data.copy_(vx_source - vx_med.view(1, vx_med.shape[0], vx_med.shape[1]))
             fluid.vx_temp.data.copy_(vx_frac)
+        else:
+            if vx_med_has_ghost:
+                vx_med_active = vx_med[nghy:nghy + grid.ny, nghz:nghz + grid.nz]
+            else:
+                vx_med_active = vx_med
+
+            if vx_has_ghost:
+                vx_active = vx_source[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
+                vx_residual_active = vx_active - vx_med_active.view(1, vx_med_active.shape[0], vx_med_active.shape[1])
+                fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_residual_active
+                fluid.vx_temp.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_frac
+            else:
+                vx_residual = vx_source - vx_med_active.view(1, vx_med_active.shape[0], vx_med_active.shape[1])
+                fluid.vx.data.copy_(vx_residual)
+                fluid.vx_temp.data.copy_(vx_frac)
     else:
-        vx_residual = fluid.vx.data - vx_med[np.newaxis, :, :]
-        np.copyto(fluid.vx.data, vx_residual)
-        np.copyto(fluid.vx_temp.data, vx_frac)
+        # CPU path with proper ghost cell handling
+        # Get ghost cell counts
+        nghy = getattr(grid, 'nghy', 0)
+        nghz = getattr(grid, 'nghz', 0)
+        
+        # Check if fields have ghost cells
+        vx_has_ghost = (vx_source.shape[1] > grid.ny) or (vx_source.shape[2] > grid.nz)
+        vx_med_has_ghost = (vx_med.shape[0] > grid.ny) or (vx_med.shape[1] > grid.nz)
+        
+        if vx_has_ghost and vx_med_has_ghost:
+            np.copyto(fluid.vx.data, vx_source - vx_med[np.newaxis, :, :])
+            np.copyto(fluid.vx_temp.data, vx_frac)
+        else:
+            if vx_med_has_ghost:
+                vx_med_active = vx_med[nghy:nghy + grid.ny, nghz:nghz + grid.nz]
+            else:
+                vx_med_active = vx_med
+
+            if vx_has_ghost:
+                vx_active = vx_source[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
+                vx_residual_active = vx_active - vx_med_active[np.newaxis, :, :]
+                fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_residual_active
+                fluid.vx_temp.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_frac
+            else:
+                vx_residual = vx_source - vx_med_active[np.newaxis, :, :]
+                np.copyto(fluid.vx.data, vx_residual)
+                np.copyto(fluid.vx_temp.data, vx_frac)
 
 
 def fargo_shift(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 1.0, isothermal: bool = True):
@@ -146,17 +169,18 @@ def fargo_shift(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 1.0, isotherm
     This is the second part of the FARGO algorithm.
     Called AFTER X advection.
 
-    Translated from transport.c lines 145-158 and newvel_x.c.
+    Translated from transport.c lines 145-158.
 
-    IMPORTANT: FARGO3D shifts MOMENTA, then reconstructs velocities from
-    momenta/density. The mathematical difference is:
-    - Correct: velocity = shift(momentum) / shift(density)
-    - Incorrect: velocity = shift(momentum / density)
+    CRITICAL: FARGO3D shifts the EXISTING momentum fields (Mpx, Mmx, etc.),
+    it does NOT recompute them from velocity! The momentum fields were
+    computed at the beginning of transport from the total velocity.
 
-    CRITICAL: In spherical coordinates, the momenta have geometric factors:
-    - X-momentum (angular momentum): Mx = (vx + rcyl * omega_frame) * rcyl * rho
-    - Y-momentum (radial): My = vy * rho
-    - Z-momentum (vertical): Mz = vz * r * rho
+    The sequence in FARGO3D transport.c:
+    1. momenta_x/y/z() - compute momenta from velocities
+    2. Z, Y transport - transport momenta
+    3. X transport with residual velocity
+    4. AdvectSHIFT(Mpx, Mmx, Mpy, Mmy, Mpz, Mmz, Density)
+    5. NewVelocity_x/y/z() - reconstruct from shifted momenta
 
     Args:
         fluid: Fluid object
@@ -175,209 +199,44 @@ def fargo_shift(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 1.0, isotherm
     nghz = getattr(grid, 'nghz', 0)
     nghx = getattr(grid, 'nghx', 0)
     
-    # Check if fields have ghost cells
-    has_ghost = (fluid.density.data.shape[1] > grid.ny) or (fluid.density.data.shape[2] > grid.nz)
+    # FARGO3D shifts the EXISTING full fields, including ghosted Y/Z rows.
+    density_a = fluid.density.data
+    mmx_a = fluid.mmx.data
+    mpx_a = fluid.mpx.data
+    mmy_a = fluid.mmy.data
+    mpy_a = fluid.mpy.data
+    mmz_a = fluid.mmz.data
+    mpz_a = fluid.mpz.data
+    energy_a = fluid.energy.data if fluid.energy is not None else None
     
-    if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
-        device = fluid.density.data.device
-        dtype = fluid.density.data.dtype
-        
-        # Get active cell coordinates
-        ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
-        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
-        
-        ymed = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
-        
-        # Extract active cells from fields if they have ghost cells
-        if has_ghost:
-            density_a = fluid.density.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vx_a = fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vy_a = fluid.vy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vz_a = fluid.vz.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            energy_a = fluid.energy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] if fluid.energy is not None else None
-        else:
-            density_a = fluid.density.data
-            vx_a = fluid.vx.data
-            vy_a = fluid.vy.data
-            vz_a = fluid.vz.data
-            energy_a = fluid.energy.data if fluid.energy is not None else None
-        
-        # Compute geometric factors for spherical coordinates
-        if grid.coordsys.name == "SPHERICAL":
-            sin_theta = torch.sin(zmed)
-            rcyl = ymed * sin_theta  # r * sin(theta) = cylindrical radius
-            
-            # X-momentum (angular momentum): Mx = (vx + rcyl * omega_frame) * rcyl * rho
-            # vx here is the RESIDUAL velocity after X transport
-            momentum_x = (vx_a + rcyl * omega_frame) * rcyl * density_a
-            
-            # Y-momentum (radial): My = vy * rho
-            momentum_y = density_a * vy_a
-            
-            # Z-momentum (vertical): Mz = vz * r * rho
-            momentum_z = vz_a * ymed * density_a
-            
-        elif grid.coordsys.name == "CYLINDRICAL":
-            # X-momentum: Mx = (vx + r * omega_frame) * r * rho
-            momentum_x = (vx_a + ymed * omega_frame) * ymed * density_a
-            
-            # Y-momentum: My = vy * rho
-            momentum_y = density_a * vy_a
-            
-            # Z-momentum: Mz = vz * rho
-            momentum_z = density_a * vz_a
-            
-        else:
-            # CARTESIAN: simple linear momenta
-            momentum_x = density_a * vx_a
-            momentum_y = density_a * vy_a
-            momentum_z = density_a * vz_a
-    else:
-        # CPU NumPy path
-        # Get active cell coordinates
-        ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
-        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
-        
-        ymed = ymed_active.reshape(1, -1, 1)
-        zmed = zmed_active.reshape(1, 1, -1)
-        
-        # Extract active cells from fields if they have ghost cells
-        if has_ghost:
-            density_a = fluid.density.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vx_a = fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vy_a = fluid.vy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            vz_a = fluid.vz.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz]
-            energy_a = fluid.energy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] if fluid.energy is not None else None
-        else:
-            density_a = fluid.density.data
-            vx_a = fluid.vx.data
-            vy_a = fluid.vy.data
-            vz_a = fluid.vz.data
-            energy_a = fluid.energy.data if fluid.energy is not None else None
-        
-        if grid.coordsys.name == "SPHERICAL":
-            sin_theta = np.sin(zmed)
-            rcyl = ymed * sin_theta
-            
-            momentum_x = (vx_a + rcyl * omega_frame) * rcyl * density_a
-            momentum_y = density_a * vy_a
-            momentum_z = vz_a * ymed * density_a
-            
-        elif grid.coordsys.name == "CYLINDRICAL":
-            momentum_x = (vx_a + ymed * omega_frame) * ymed * density_a
-            momentum_y = density_a * vy_a
-            momentum_z = density_a * vz_a
-            
-        else:
-            momentum_x = density_a * vx_a
-            momentum_y = density_a * vy_a
-            momentum_z = density_a * vz_a
-
     # Shift all fields by nshift (density and momenta)
-    # FARGO3D transport.c lines 145-158: shift density, momenta, and energy (adiabatic only)
+    # FARGO3D transport.c lines 145-158
     advect_shift(density_a, nshift, grid)
+    advect_shift(mpx_a, nshift, grid)
+    advect_shift(mmx_a, nshift, grid)
+    advect_shift(mpy_a, nshift, grid)
+    advect_shift(mmy_a, nshift, grid)
+    advect_shift(mpz_a, nshift, grid)
+    advect_shift(mmz_a, nshift, grid)
     
     # Apply density floor after shift
     if HAS_TORCH and isinstance(density_a, torch.Tensor):
         density_a.clamp_(min=1e-11)
     else:
         np.maximum(density_a, 1e-11, out=density_a)
-    
-    advect_shift(momentum_x, nshift, grid)
-    advect_shift(momentum_y, nshift, grid)
-    advect_shift(momentum_z, nshift, grid)
 
     # CRITICAL: Only shift energy for ADIABATIC simulations!
-    # For isothermal, energy field stores sound speed (cs) which is fixed in space.
-    # See FARGO3D transport.c lines 155-158: AdvectSHIFT(Energy, Nshift) is inside #ifdef ADIABATIC
     if energy_a is not None and not isothermal:
         advect_shift(energy_a, nshift, grid)
-
-    # Reconstruct velocities from shifted momenta/density
-    # FARGO3D newvel_x.c, newvel_y.c, newvel_z.c use VOLUME-WEIGHTED AVERAGE:
-    # vx[ll] = (mmx[ll]*Vol(i,j,k) + mpx[llxm]*Vol(ixm,j,k)) / ((rho[ll]*Vol(i,j,k)+rho[llxm]*Vol(ixm,j,k))*rcyl) - OMEGAFRAME*rcyl
-    # For uniform volumes, this simplifies to:
-    # vx = (M[i] + M[i-1]) / ((rho[i] + rho[i-1]) * rcyl) - omega_frame * rcyl
     
-    if HAS_TORCH and isinstance(density_a, torch.Tensor):
-        # Get momenta and density at i-1 (left neighbor in X)
-        momentum_x_left = torch.roll(momentum_x, 1, dims=0)
-        momentum_y_left = torch.roll(momentum_y, 1, dims=0)
-        momentum_z_left = torch.roll(momentum_z, 1, dims=0)
-        density_left = torch.roll(density_a, 1, dims=0)
-        
-        # Volume-weighted reconstruction (assuming uniform volumes)
-        rho_avg = density_a + density_left + 1e-30
-        
-        # Reconstruct velocities using the proper formulas for each coordinate system
-        if grid.coordsys.name == "SPHERICAL":
-            sin_theta = torch.sin(zmed)
-            rcyl = ymed * sin_theta
-            
-            vx_total = (momentum_x + momentum_x_left) / (rho_avg * rcyl) - omega_frame * rcyl
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / (rho_avg * ymed)
-            
-        elif grid.coordsys.name == "CYLINDRICAL":
-            vx_total = (momentum_x + momentum_x_left) / (rho_avg * ymed) - omega_frame * ymed
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / rho_avg
-            
-        else:
-            vx_total = (momentum_x + momentum_x_left) / rho_avg
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / rho_avg
-
-        # Copy results back to active cells
-        if has_ghost:
-            fluid.density.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = density_a
-            fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vx_total
-            fluid.vy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vy_total
-            fluid.vz.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = vz_total
-            if energy_a is not None:
-                fluid.energy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz] = energy_a
-        else:
-            fluid.vx.data.copy_(vx_total)
-            fluid.vy.data.copy_(vy_total)
-            fluid.vz.data.copy_(vz_total)
-    else:
-        # CPU NumPy path
-        # Get momenta and density at i-1
-        momentum_x_left = np.roll(momentum_x, 1, axis=0)
-        momentum_y_left = np.roll(momentum_y, 1, axis=0)
-        momentum_z_left = np.roll(momentum_z, 1, axis=0)
-        density_left = np.roll(density_a, 1, axis=0)
-        
-        rho_avg = density_a + density_left + 1e-30
-        
-        if grid.coordsys.name == "SPHERICAL":
-            sin_theta = np.sin(zmed)
-            rcyl = ymed * sin_theta
-            
-            vx_total = (momentum_x + momentum_x_left) / (rho_avg * rcyl) - omega_frame * rcyl
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / (rho_avg * ymed)
-            
-        elif grid.coordsys.name == "CYLINDRICAL":
-            vx_total = (momentum_x + momentum_x_left) / (rho_avg * ymed) - omega_frame * ymed
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / rho_avg
-            
-        else:
-            vx_total = (momentum_x + momentum_x_left) / rho_avg
-            vy_total = (momentum_y + momentum_y_left) / rho_avg
-            vz_total = (momentum_z + momentum_z_left) / rho_avg
-
-        if has_ghost:
-            np.copyto(fluid.density.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz], density_a)
-            np.copyto(fluid.vx.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz], vx_total)
-            np.copyto(fluid.vy.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz], vy_total)
-            np.copyto(fluid.vz.data[:, nghy:nghy + grid.ny, nghz:nghz + grid.nz], vz_total)
-        else:
-            np.copyto(fluid.vx.data, vx_total)
-            np.copyto(fluid.vy.data, vy_total)
-            np.copyto(fluid.vz.data, vz_total)
+    # Reconstruct velocities from shifted momenta/density using new_velocity functions
+    # This uses the proper volume-weighted reconstruction
+    from ..hydro.momenta import new_velocity_x, new_velocity_y, new_velocity_z
+    
+    # Reconstruct velocities from the shifted momenta
+    new_velocity_x(fluid, grid, omega_frame)
+    new_velocity_y(fluid, grid, omega_frame)
+    new_velocity_z(fluid, grid, omega_frame)
 
     # Clear nshift
     fluid.nshift = None
@@ -395,38 +254,69 @@ def compute_vmed(
     This computes the mean velocity at each (y, z) location by
     averaging over the X (azimuthal) direction.
     
+    CRITICAL: Only average over ACTIVE cells, not ghost cells!
+    Ghost cells in vx have boundary condition values that would corrupt the mean.
+    
     Args:
-        vx: X velocity field (3D array)
+        vx: X velocity field (3D array, may include ghost cells)
         grid: Grid object
     
     Returns:
-        2D array of azimuthally averaged velocity
+        2D array of azimuthally averaged velocity (shape: ny+2*nghy, nz+2*nghz)
+        Ghost cells in Y/Z are preserved but only active cells in X are averaged.
     """
     nx, ny, nz = vx.shape
     
+    # Get ghost cell counts
+    nghx = getattr(grid, 'nghx', 0)
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nghz', 0)
+    
+    # Check if vx has ghost cells
+    vx_has_ghost_x = nx > grid.nx
+    vx_has_ghost_yz = (ny > grid.ny) or (nz > grid.nz)
+    
     if HAS_TORCH and isinstance(vx, torch.Tensor):
-        return _compute_vmed_torch(vx, nx, ny, nz)
+        return _compute_vmed_torch(vx, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
     else:
-        return _compute_vmed_numpy(vx, nx, ny, nz)
+        return _compute_vmed_numpy(vx, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
 
 
-def _compute_vmed_numpy(vx: np.ndarray, nx: int, ny: int, nz: int) -> np.ndarray:
+def _compute_vmed_numpy(vx: np.ndarray, nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool) -> np.ndarray:
     """
     NumPy implementation of azimuthal averaging.
     
-    vx_med[j, k] = (1/nx) * sum_i vx[i, j, k]
+    CRITICAL: Only average over ACTIVE cells in X direction.
+    Ghost cells in Y/Z are preserved in the output.
+    
+    vx_med[j, k] = (1/grid_nx) * sum_{i=nghx}^{nghx+grid_nx-1} vx[i, j, k]
     """
-    # Average over X (axis 0)
-    vx_med = np.mean(vx, axis=0)
+    if has_ghost_x:
+        # Only average over active cells in X direction
+        vx_active_x = vx[nghx:nghx + grid_nx, :, :]
+        vx_med = np.mean(vx_active_x, axis=0)
+    else:
+        # No ghost cells in X, average over all
+        vx_med = np.mean(vx, axis=0)
+    
     return vx_med
 
 
-def _compute_vmed_torch(vx, nx: int, ny: int, nz: int):
+def _compute_vmed_torch(vx, nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool):
     """
     PyTorch implementation of azimuthal averaging.
+    
+    CRITICAL: Only average over ACTIVE cells in X direction.
+    Ghost cells in Y/Z are preserved in the output.
     """
-    # Average over X (dim 0)
-    vx_med = torch.mean(vx, dim=0)
+    if has_ghost_x:
+        # Only average over active cells in X direction
+        vx_active_x = vx[nghx:nghx + grid_nx, :, :]
+        vx_med = torch.mean(vx_active_x, dim=0)
+    else:
+        # No ghost cells in X, average over all
+        vx_med = torch.mean(vx, dim=0)
+    
     return vx_med
 
 
@@ -593,37 +483,35 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
     nghy = getattr(grid, 'nghy', 0)
     nghz = getattr(grid, 'nzgh', 0) if hasattr(grid, 'nzgh') else getattr(grid, 'nghz', 0)
     
-    # Check if vx_med has ghost cells (larger than active grid)
+    # FARGO3D ComputeResidual runs on the full Y/Z mesh, including ghost cells.
     vx_med_has_ghost = (vx_med.shape[0] > ny_active) or (vx_med.shape[1] > nz_active)
-    
-    # Extract active cells from vx_med if it has ghost cells
     if vx_med_has_ghost:
-        vx_med_active = vx_med[nghy:nghy + ny_active, nghz:nghz + nz_active]
+        vx_med_work = vx_med
+        ymed_work = grid.ymed
+        zmed_work = grid.zmed
+        ny_work, nz_work = vx_med.shape
     else:
-        vx_med_active = vx_med
-
-    # Extract active cell coordinates (excluding ghost cells)
-    # grid.ymed/zmed include ghost cells, so we need to slice
-    ymed_active = grid.ymed[nghy:nghy + ny_active] if len(grid.ymed) > ny_active else grid.ymed
-    zmed_active = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
+        vx_med_work = vx_med
+        ymed_work = grid.ymed[nghy:nghy + ny_active] if len(grid.ymed) > ny_active else grid.ymed
+        zmed_work = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
+        ny_work, nz_work = vx_med.shape
 
     # Build zone_size_x as a 2D tensor [ny, nz]
     if grid.coordsys.name == "SPHERICAL":
         # zone_size_x = dx * r * sin(theta)
-        r = torch.tensor(ymed_active, device=device, dtype=dtype).view(-1, 1)  # [ny, 1]
-        theta = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, -1)  # [1, nz]
+        r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
+        theta = torch.tensor(zmed_work, device=device, dtype=dtype).view(1, -1)
         zone_size_x = dx * r * torch.sin(theta)  # [ny, nz] via broadcast
     elif grid.coordsys.name == "CYLINDRICAL":
         # zone_size_x = dx * r
-        r = torch.tensor(ymed_active, device=device, dtype=dtype).view(-1, 1)  # [ny, 1]
+        r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
         zone_size_x = dx * r  # [ny, 1] broadcast to [ny, nz]
     else:
         # Cartesian: zone_size_x = dx (scalar, broadcast everywhere)
         zone_size_x = dx
 
-    # Compute ntilde = vx_med_active * dt / zone_size_x
-    # vx_med_active: [ny_active, nz_active], zone_size_x: [ny_active, nz_active] or scalar
-    ntilde = vx_med_active * dt / zone_size_x  # [ny_active, nz_active]
+    # Compute ntilde = vx_med * dt / zone_size_x on the same mesh as FARGO3D.
+    ntilde = vx_med_work * dt / zone_size_x
 
     # Compute nround = floor(ntilde + 0.5) -- round to nearest integer
     nround = torch.floor(ntilde + 0.5)  # [ny_active, nz_active]
@@ -635,9 +523,9 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
     # vx_frac_val = (ntilde - nround) * zone_size_x / dt  [ny_active, nz_active]
     vx_frac_val = (ntilde - nround) * zone_size_x / dt
 
-    # Broadcast vx_frac from [ny_active, nz_active] to [nx, ny_active, nz_active]
+    # Broadcast vx_frac from [ny, nz] to [nx, ny, nz]
     # Use expand which creates a view (no memory copy)
-    vx_frac = vx_frac_val.view(1, ny_active, nz_active).expand(nx, -1, -1).clone()
+    vx_frac = vx_frac_val.view(1, ny_work, nz_work).expand(nx, -1, -1).clone()
 
     return nshift, vx_frac
 
@@ -655,38 +543,32 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
     nghy = getattr(grid, 'nghy', 0)
     nghz = getattr(grid, 'nghz', 0)
     
-    # Check if vx_med has ghost cells (larger than active grid)
+    # FARGO3D ComputeResidual runs on the full Y/Z mesh, including ghost cells.
     vx_med_has_ghost = (vx_med.shape[0] > ny_active) or (vx_med.shape[1] > nz_active)
-    
-    # Extract active cells from vx_med if it has ghost cells
     if vx_med_has_ghost:
-        vx_med_active = vx_med[nghy:nghy + ny_active, nghz:nghz + nz_active]
+        vx_med_work = vx_med
+        ymed_work = grid.ymed
+        zmed_work = grid.zmed
+        ny_work, nz_work = vx_med.shape
     else:
-        vx_med_active = vx_med
-    
-    # Extract active cell coordinates
-    ymed_active = grid.ymed[nghy:nghy + ny_active] if len(grid.ymed) > ny_active else grid.ymed
-    zmed_active = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
-    nghy = getattr(grid, 'nghy', 0)
-    nghz = getattr(grid, 'nzgh', 0) if hasattr(grid, 'nzgh') else getattr(grid, 'nghz', 0)
-
-    # Extract active cell coordinates (excluding ghost cells)
-    ymed_active = grid.ymed[nghy:nghy + ny] if len(grid.ymed) > ny else grid.ymed
-    zmed_active = grid.zmed[nghz:nghz + nz] if len(grid.zmed) > nz else grid.zmed
+        vx_med_work = vx_med
+        ymed_work = grid.ymed[nghy:nghy + ny_active] if len(grid.ymed) > ny_active else grid.ymed
+        zmed_work = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
+        ny_work, nz_work = vx_med.shape
 
     # Build zone_size_x as a 2D array
     if grid.coordsys.name == "SPHERICAL":
-        r = ymed_active.reshape(-1, 1)  # [ny, 1]
-        theta = zmed_active.reshape(1, -1)  # [1, nz]
+        r = np.asarray(ymed_work).reshape(-1, 1)
+        theta = np.asarray(zmed_work).reshape(1, -1)
         zone_size_x = dx * r * np.sin(theta)  # [ny, nz]
     elif grid.coordsys.name == "CYLINDRICAL":
-        r = ymed_active.reshape(-1, 1)  # [ny, 1]
+        r = np.asarray(ymed_work).reshape(-1, 1)
         zone_size_x = dx * r  # [ny, 1]
     else:
         zone_size_x = dx
 
-    # Compute ntilde = vx_med * dt / zone_size_x
-    ntilde = vx_med * dt / zone_size_x
+    # Compute ntilde = vx_med * dt / zone_size_x on the same mesh as FARGO3D.
+    ntilde = vx_med_work * dt / zone_size_x
 
     # Compute nround = floor(ntilde + 0.5)
     nround = np.floor(ntilde + 0.5)
@@ -698,7 +580,7 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
     vx_frac_val = (ntilde - nround) * zone_size_x / dt
 
     # Broadcast to 3D: [nx, ny, nz]
-    vx_frac = np.broadcast_to(vx_frac_val[np.newaxis, :, :], (nx, ny, nz)).copy()
+    vx_frac = np.broadcast_to(vx_frac_val[np.newaxis, :, :], (nx, ny_work, nz_work)).copy()
 
     return nshift, vx_frac
 

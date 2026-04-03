@@ -88,6 +88,16 @@ class Fluid:
         # 2D fields for FARGO algorithm
         self.vx_med: Optional[Field2D] = None
         
+        # Staggered momentum fields (FARGO3D Mm/Mp pairs)
+        # These store momentum at cell interfaces
+        # Mmx: momentum at left interface, Mpx: momentum at right interface (X direction)
+        self.mmx: Optional[Field] = None  # X-momentum at cell i
+        self.mpx: Optional[Field] = None  # X-momentum at cell i+1
+        self.mmy: Optional[Field] = None  # Y-momentum at cell j
+        self.mpy: Optional[Field] = None  # Y-momentum at cell j+1
+        self.mmz: Optional[Field] = None  # Z-momentum at cell k
+        self.mpz: Optional[Field] = None  # Z-momentum at cell k+1
+        
         # Initialize fields
         self._init_fields()
     
@@ -182,10 +192,76 @@ class Fluid:
         )
         
         # 2D field for azimuthal average (FARGO algorithm)
+        # vx_med must include ghost cells to match compute_vmed output
+        # After ghost cell fix, compute_vmed returns (ny + 2*nghy, nz + 2*nghz)
+        if self.grid is not None:
+            nghy = getattr(self.grid, 'nghy', 0)
+            nghz = getattr(self.grid, 'nghz', 0)
+            ny_tot = self.ny + 2 * nghy
+            nz_tot = self.nz + 2 * nghz
+        else:
+            ny_tot = self.ny
+            nz_tot = self.nz
+        
         self.vx_med = Field2D(
             name=f"{self.name}_vx_med",
+            ny=ny_tot,
+            nz=nz_tot,
+            use_gpu=self.use_gpu,
+        )
+        
+        # Initialize staggered momentum fields
+        # Mmx/Mpx: X-direction momentum (for X transport)
+        self.mmx = Field(
+            name=f"{self.name}_mmx",
+            nx=self.nx,
             ny=self.ny,
             nz=self.nz,
+            grid=self.grid,
+            use_gpu=self.use_gpu,
+        )
+        self.mpx = Field(
+            name=f"{self.name}_mpx",
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            grid=self.grid,
+            use_gpu=self.use_gpu,
+        )
+        
+        # Mmy/Mpy: Y-direction momentum (for Y transport)
+        self.mmy = Field(
+            name=f"{self.name}_mmy",
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            grid=self.grid,
+            use_gpu=self.use_gpu,
+        )
+        self.mpy = Field(
+            name=f"{self.name}_mpy",
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            grid=self.grid,
+            use_gpu=self.use_gpu,
+        )
+        
+        # Mmz/Mpz: Z-direction momentum (for Z transport)
+        self.mmz = Field(
+            name=f"{self.name}_mmz",
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            grid=self.grid,
+            use_gpu=self.use_gpu,
+        )
+        self.mpz = Field(
+            name=f"{self.name}_mpz",
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            grid=self.grid,
             use_gpu=self.use_gpu,
         )
     

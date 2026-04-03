@@ -8,7 +8,7 @@ orbital evolution, and planet-disk interactions.
 """
 
 import numpy as np
-from typing import List, Optional, TYPE_CHECKING
+from typing import List, Optional, TYPE_CHECKING, Dict, Any
 from dataclasses import dataclass
 
 if TYPE_CHECKING:
@@ -78,19 +78,17 @@ class PlanetarySystem:
                 
                 # Parse planet data
                 parts = line.split()
-                if len(parts) >= 8:
-                    planet = Planet(
+                if len(parts) >= 6:
+                    feel_disk = parts[4].lower().startswith(('y', 't'))
+                    feel_others = parts[5].lower().startswith(('y', 't'))
+                    self.add_planet_from_orbit(
                         name=parts[0],
-                        mass=float(parts[1]),
-                        x=float(parts[2]),
-                        y=float(parts[3]),
-                        z=float(parts[4]),
-                        vx=float(parts[5]),
-                        vy=float(parts[6]),
-                        vz=float(parts[7]),
+                        distance=float(parts[1]),
+                        mass=float(parts[2]),
+                        accretion_rate=float(parts[3]),
+                        feel_disk=feel_disk,
+                        feel_others=feel_others,
                     )
-                    self.planets.append(planet)
-                    self.n_planets += 1
     
     def add_planet(
         self,
@@ -113,6 +111,55 @@ class PlanetarySystem:
             vx, vy, vz: Initial velocity
         """
         planet = Planet(name, mass, x, y, z, vx, vy, vz)
+        self.planets.append(planet)
+        self.n_planets += 1
+
+    def add_planet_from_orbit(
+        self,
+        name: str,
+        distance: float,
+        mass: float,
+        accretion_rate: float = 0.0,
+        feel_disk: bool = True,
+        feel_others: bool = True,
+        eccentricity: float = 0.0,
+        inclination: float = 0.0,
+        gravitational_constant: float = 1.0,
+        star_mass: float = 1.0,
+    ):
+        """
+        Initialize a planet from the same orbital convention as FARGO3D's
+        InitPlanetarySystem(): apoastron on the +x axis.
+        """
+        distance = float(distance)
+        mass = float(mass)
+        eccentricity = float(eccentricity)
+        inclination = float(inclination)
+
+        x = distance * (1.0 + eccentricity)
+        y = 0.0
+        z = 0.0
+
+        vy = np.sqrt(gravitational_constant * (star_mass + mass) / distance)
+        vy *= np.sqrt((1.0 - eccentricity) / (1.0 + eccentricity))
+        vy *= np.cos(inclination)
+        vx = -0.0 * vy
+        cos_inc = np.cos(inclination)
+        vz = 0.0 if abs(cos_inc) < 1.0e-14 else vy * np.sin(inclination) / cos_inc
+
+        planet = Planet(
+            name=name,
+            mass=mass,
+            x=x,
+            y=y,
+            z=z,
+            vx=vx,
+            vy=vy,
+            vz=vz,
+            accretion_rate=accretion_rate,
+            feel_disk=feel_disk,
+            feel_others=feel_others,
+        )
         self.planets.append(planet)
         self.n_planets += 1
     
@@ -173,16 +220,139 @@ class PlanetarySystem:
             planet.vx += 0.5 * dt * ax[i]
             planet.vy += 0.5 * dt * ay[i]
             planet.vz += 0.5 * dt * az[i]
-            
-            # Drift
-            planet.x += dt * planet.vx
-            planet.y += dt * planet.vy
-            planet.z += dt * planet.vz
-            
-            # Kick
-            planet.vx += 0.5 * dt * ax[i]
-            planet.vy += 0.5 * dt * ay[i]
-            planet.vz += 0.5 * dt * az[i]
+
+    def rotate(self, angle: float):
+        """Rotate positions and velocities by the frame angle, like RotatePsys()."""
+        sint = np.sin(angle)
+        cost = np.cos(angle)
+        for planet in self.planets:
+            xt = planet.x
+            yt = planet.y
+            planet.x = xt * cost + yt * sint
+            planet.y = -xt * sint + yt * cost
+
+            vxt = planet.vx
+            vyt = planet.vy
+            planet.vx = vxt * cost + vyt * sint
+            planet.vy = -vxt * sint + vyt * cost
+
+    def advance_rk5(
+        self,
+        dt: float,
+        gravitational_constant: float = 1.0,
+        star_mass: float = 1.0,
+        indirect_term: bool = False,
+    ):
+        """
+        Advance the planetary system with the RK5 scheme from runge_kutta.c.
+        """
+        n = self.n_planets
+        if n == 0:
+            return
+
+        q0 = np.zeros(6 * n, dtype=np.float64)
+        q1 = np.zeros_like(q0)
+        masses = np.zeros(n, dtype=np.float64)
+        feelothers = np.zeros(n, dtype=bool)
+
+        for i, planet in enumerate(self.planets):
+            q0[i] = planet.x
+            q0[i + n] = planet.y
+            q0[i + 2 * n] = planet.z
+            q0[i + 3 * n] = planet.vx
+            q0[i + 4 * n] = planet.vy
+            q0[i + 5 * n] = planet.vz
+            masses[i] = planet.mass
+            feelothers[i] = planet.feel_others
+
+        def deriv_motion(q_init: np.ndarray) -> np.ndarray:
+            x = q_init[:n]
+            y = q_init[n:2 * n]
+            z = q_init[2 * n:3 * n]
+            vx = q_init[3 * n:4 * n]
+            vy = q_init[4 * n:5 * n]
+            vz = q_init[5 * n:6 * n]
+
+            deriv = np.zeros_like(q_init)
+            deriv[:n] = vx
+            deriv[n:2 * n] = vy
+            deriv[2 * n:3 * n] = vz
+
+            dist = np.sqrt(x * x + y * y + z * z)
+            dist3 = np.where(dist > 0.0, dist * dist * dist, np.inf)
+            deriv[3 * n:4 * n] = -gravitational_constant * star_mass * x / dist3
+            deriv[4 * n:5 * n] = -gravitational_constant * star_mass * y / dist3
+            deriv[5 * n:6 * n] = -gravitational_constant * star_mass * z / dist3
+
+            if indirect_term:
+                for i in range(n):
+                    for j in range(n):
+                        coef = gravitational_constant * masses[j] / dist3[j]
+                        deriv[i + 3 * n] -= coef * x[j]
+                        deriv[i + 4 * n] -= coef * y[j]
+                        deriv[i + 5 * n] -= coef * z[j]
+
+            for i in range(n):
+                if not feelothers[i]:
+                    continue
+                for j in range(n):
+                    if i == j:
+                        continue
+                    dx = x[j] - x[i]
+                    dy = y[j] - y[i]
+                    dz = z[j] - z[i]
+                    d = np.sqrt(dx * dx + dy * dy + dz * dz)
+                    if d <= 0.0:
+                        continue
+                    coef = gravitational_constant * masses[j] / (d * d * d)
+                    deriv[i + 3 * n] += coef * dx
+                    deriv[i + 4 * n] += coef * dy
+                    deriv[i + 5 * n] += coef * dz
+
+            return deriv * dt
+
+        def translate(qold, c1, c2, c3, c4, c5, k1, k2, k3, k4, k5):
+            return qold + c1 * k1 + c2 * k2 + c3 * k3 + c4 * k4 + c5 * k5
+
+        k1 = deriv_motion(q0)
+        q1 = translate(q0, 0.2, 0.0, 0.0, 0.0, 0.0, k1, 0.0, 0.0, 0.0, 0.0)
+        k2 = deriv_motion(q1)
+        q1 = translate(q0, 0.075, 0.225, 0.0, 0.0, 0.0, k1, k2, 0.0, 0.0, 0.0)
+        k3 = deriv_motion(q1)
+        q1 = translate(q0, 0.3, -0.9, 1.2, 0.0, 0.0, k1, k2, k3, 0.0, 0.0)
+        k4 = deriv_motion(q1)
+        q1 = translate(q0, -11.0 / 54.0, 2.5, -70.0 / 27.0, 35.0 / 27.0, 0.0, k1, k2, k3, k4, 0.0)
+        k5 = deriv_motion(q1)
+        q1 = translate(
+            q0,
+            1631.0 / 55296.0,
+            175.0 / 512.0,
+            575.0 / 13824.0,
+            44275.0 / 110592.0,
+            253.0 / 4096.0,
+            k1,
+            k2,
+            k3,
+            k4,
+            k5,
+        )
+        k6 = deriv_motion(q1)
+
+        q1 = (
+            q0
+            + 37.0 / 378.0 * k1
+            + 250.0 / 621.0 * k3
+            + 125.0 / 594.0 * k4
+            + 512.0 / 1771.0 * k6
+        )
+
+        for i, planet in enumerate(self.planets):
+            planet.x = q1[i]
+            planet.y = q1[i + n]
+            planet.z = q1[i + 2 * n]
+            planet.vx = q1[i + 3 * n]
+            planet.vy = q1[i + 4 * n]
+            planet.vz = q1[i + 5 * n]
     
     def compute_total_mass(self) -> float:
         """Compute total mass of all planets."""
@@ -214,3 +384,27 @@ def create_planetary_system(
         PlanetarySystem object
     """
     return PlanetarySystem(config_file)
+
+
+def create_planetary_system_from_config(
+    config: Dict[str, Any],
+    gravitational_constant: float = 1.0,
+    star_mass: float = 1.0,
+    eccentricity: float = 0.0,
+    inclination: float = 0.0,
+) -> PlanetarySystem:
+    """Create a planetary system from the in-memory config used by the examples."""
+    system = PlanetarySystem()
+    system.add_planet_from_orbit(
+        name=config.get("name", "planet"),
+        distance=config.get("distance", 1.0),
+        mass=config.get("mass", 0.0),
+        accretion_rate=config.get("accretion", 0.0),
+        feel_disk=config.get("feels_disk", True),
+        feel_others=config.get("feels_others", True),
+        eccentricity=eccentricity,
+        inclination=inclination,
+        gravitational_constant=gravitational_constant,
+        star_mass=star_mass,
+    )
+    return system

@@ -59,6 +59,42 @@ def fill_ghost_cells(
             _fill_ghosts_x(fluid.energy.data, grid)
 
 
+def fill_ghost_cells_x(fluid: 'Fluid', grid: 'Grid'):
+    """Fill ghost cells in X direction only."""
+    if grid.nghx == 0:
+        return
+    _fill_ghosts_x(fluid.density.data, grid)
+    _fill_ghosts_x(fluid.vx.data, grid)
+    _fill_ghosts_x(fluid.vy.data, grid)
+    _fill_ghosts_x(fluid.vz.data, grid)
+    if fluid.energy is not None:
+        _fill_ghosts_x(fluid.energy.data, grid)
+
+
+def fill_ghost_cells_y(fluid: 'Fluid', grid: 'Grid'):
+    """Fill ghost cells in Y direction only."""
+    if grid.nghy == 0:
+        return
+    _fill_ghosts_y(fluid.density.data, grid)
+    _fill_ghosts_y(fluid.vx.data, grid)
+    _fill_ghosts_y(fluid.vy.data, grid)
+    _fill_ghosts_y(fluid.vz.data, grid)
+    if fluid.energy is not None:
+        _fill_ghosts_y(fluid.energy.data, grid)
+
+
+def fill_ghost_cells_z(fluid: 'Fluid', grid: 'Grid'):
+    """Fill ghost cells in Z direction only."""
+    if grid.nghz == 0:
+        return
+    _fill_ghosts_z(fluid.density.data, grid)
+    _fill_ghosts_z(fluid.vx.data, grid)
+    _fill_ghosts_z(fluid.vy.data, grid)
+    _fill_ghosts_z(fluid.vz.data, grid)
+    if fluid.energy is not None:
+        _fill_ghosts_z(fluid.energy.data, grid)
+
+
 def _fill_ghosts_x(field: np.ndarray, grid: 'Grid'):
     """
     Fill ghost cells in X direction.
@@ -159,6 +195,54 @@ def _fill_ghosts_y_torch(field, nx: int, ny: int, nz: int, nghy: int):
     # Outer boundary
     for j in range(ny - nghy, ny):
         field[:, j, :] = field[:, ny - nghy - 1, :]
+
+
+def _fill_ghosts_z(field: np.ndarray, grid: 'Grid'):
+    """
+    Fill ghost cells in Z direction.
+    
+    Args:
+        field: 3D field array
+        grid: Grid object
+    """
+    nx, ny, nz = field.shape
+    nghz = grid.nghz
+    
+    if nghz == 0:
+        return
+    
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        _fill_ghosts_z_torch(field, nx, ny, nz, nghz)
+    else:
+        _fill_ghosts_z_numpy(field, nx, ny, nz, nghz)
+
+
+def _fill_ghosts_z_numpy(field: np.ndarray, nx: int, ny: int, nz: int, nghz: int):
+    """NumPy implementation of Z ghost cell filling."""
+    # Lower boundary (k < nghz): copy from first active cell
+    for k in range(nghz):
+        k_src = nghz
+        for i in range(nx):
+            for j in range(ny):
+                field[i, j, k] = field[i, j, k_src]
+    
+    # Upper boundary (k >= nz - nghz): copy from last active cell
+    for k in range(nz - nghz, nz):
+        k_src = nz - nghz - 1
+        for i in range(nx):
+            for j in range(ny):
+                field[i, j, k] = field[i, j, k_src]
+
+
+def _fill_ghosts_z_torch(field, nx: int, ny: int, nz: int, nghz: int):
+    """PyTorch implementation of Z ghost cell filling."""
+    # Lower boundary
+    for k in range(nghz):
+        field[:, :, k] = field[:, :, nghz]
+    
+    # Upper boundary
+    for k in range(nz - nghz, nz):
+        field[:, :, k] = field[:, :, nz - nghz - 1]
 
 
 def check_mute_y(fluid: 'Fluid', grid: 'Grid'):

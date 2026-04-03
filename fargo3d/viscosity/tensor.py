@@ -62,24 +62,62 @@ class ViscosityTensor:
         self.g = params.get('G', 1.0)  # Gravitational constant
         self.mstar = params.get('MSTAR', 1.0)  # Star mass
 
-        # Initialize tensor components
-        nx, ny, nz = grid.nx, grid.ny, grid.nz
+        # Tensor storage is allocated lazily to match the fluid backend and the
+        # full field shape, including ghost zones.
+        self.tauxx = None
+        self.tauyy = None
+        self.tauzz = None
+        self.tauyx = None
+        self.tauxz = None
+        self.tauzy = None
 
-        if HAS_TORCH and params.get('USE_GPU', False):
-            device = params.get('DEVICE', 'cuda')
-            self.tauxx = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.tauyy = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.tauzz = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.tauyx = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.tauxz = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.tauzy = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
+    def _ensure_storage(self, reference):
+        """Allocate tensor storage that matches the backend and shape of a field."""
+        shape = reference.shape
+        if HAS_TORCH and isinstance(reference, torch.Tensor):
+            need_new = (
+                not isinstance(self.tauxx, torch.Tensor)
+                or self.tauxx.shape != shape
+                or self.tauxx.device != reference.device
+                or self.tauxx.dtype != reference.dtype
+            )
+            if need_new:
+                kwargs = {"device": reference.device, "dtype": reference.dtype}
+                self.tauxx = torch.zeros(shape, **kwargs)
+                self.tauyy = torch.zeros(shape, **kwargs)
+                self.tauzz = torch.zeros(shape, **kwargs)
+                self.tauyx = torch.zeros(shape, **kwargs)
+                self.tauxz = torch.zeros(shape, **kwargs)
+                self.tauzy = torch.zeros(shape, **kwargs)
+            else:
+                self.tauxx.zero_()
+                self.tauyy.zero_()
+                self.tauzz.zero_()
+                self.tauyx.zero_()
+                self.tauxz.zero_()
+                self.tauzy.zero_()
         else:
-            self.tauxx = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.tauyy = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.tauzz = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.tauyx = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.tauxz = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.tauzy = np.zeros((nx, ny, nz), dtype=np.float64)
+            dtype = reference.dtype
+            need_new = (
+                isinstance(self.tauxx, torch.Tensor)
+                or self.tauxx is None
+                or self.tauxx.shape != shape
+                or self.tauxx.dtype != dtype
+            )
+            if need_new:
+                self.tauxx = np.zeros(shape, dtype=dtype)
+                self.tauyy = np.zeros(shape, dtype=dtype)
+                self.tauzz = np.zeros(shape, dtype=dtype)
+                self.tauyx = np.zeros(shape, dtype=dtype)
+                self.tauxz = np.zeros(shape, dtype=dtype)
+                self.tauzy = np.zeros(shape, dtype=dtype)
+            else:
+                self.tauxx.fill(0.0)
+                self.tauyy.fill(0.0)
+                self.tauzz.fill(0.0)
+                self.tauyx.fill(0.0)
+                self.tauxz.fill(0.0)
+                self.tauzy.fill(0.0)
 
     def compute(self, fluid: 'Fluid'):
         """
@@ -88,6 +126,8 @@ class ViscosityTensor:
         Args:
             fluid: Fluid object
         """
+        self._ensure_storage(fluid.density.data)
+
         if self.grid.coordsys.name == "CARTESIAN":
             self._compute_cartesian(fluid)
         elif self.grid.coordsys.name == "CYLINDRICAL":
@@ -287,63 +327,212 @@ class ViscosityTensor:
         vx = fluid.vx.data  # v_phi
         vy = fluid.vy.data  # v_r
         vz = fluid.vz.data  # v_theta
-
-        nx, ny, nz = self.grid.nx, self.grid.ny, self.grid.nz
-
-        # Get grid coordinates
-        ymed = self.grid.ymed  # radial coordinates
-        zmed = self.grid.zmed  # theta coordinates
+        energy = fluid.energy.data if fluid.energy is not None else None
 
         if HAS_TORCH and isinstance(rho, torch.Tensor):
-            self._compute_spherical_torch(rho, vx, vy, vz, ymed, zmed, nx, ny, nz)
+            self._compute_spherical_torch(rho, vx, vy, vz, energy)
         else:
-            self._compute_spherical_numpy(rho, vx, vy, vz, ymed, zmed, nx, ny, nz)
+            self._compute_spherical_numpy(rho, vx, vy, vz, energy)
 
-    def _compute_spherical_numpy(self, rho, vx, vy, vz, ymed, zmed, nx, ny, nz):
-        """NumPy implementation of spherical viscosity tensor."""
+    def _compute_spherical_numpy(self, rho, vx, vy, vz, energy):
+        """NumPy implementation of visctensor_sph.c."""
+        dx = self.grid.dx
+        ymed = self.grid.ymed
+        ymin = self.grid.ymin
+        zmed = self.grid.zmed
+        zmin = self.grid.zmin
+
+        isothermal = not self.params.get('ADIABATIC', False)
+        alpha = self.alpha
         nu = self.nu
 
-        for i in range(1, nx - 1):
+        nx, ny, nz = rho.shape
+        for i in range(nx):
+            ip = (i + 1) % nx
+            im = (i - 1) % nx
             for j in range(1, ny - 1):
                 for k in range(1, nz - 1):
-                    r = ymed[j]
-                    theta = zmed[k]
-                    sin_theta = np.sin(theta)
-                    cos_theta = np.cos(theta)
+                    if alpha > 0.0 and energy is not None:
+                        if isothermal:
+                            viscosity = alpha * energy[i, j, k] * energy[i, j, k] * np.sqrt(ymed[j] ** 3 / (self.g * self.mstar))
+                            e4 = energy[i, j, k] + energy[im, j, k] + energy[i, j - 1, k] + energy[im, j - 1, k]
+                            viscositym = alpha * 0.0625 * e4 * e4 * np.sqrt(ymin[j] ** 3 / (self.g * self.mstar))
+                            e4 = energy[i, j, k] + energy[i, j, k - 1] + energy[im, j, k] + energy[im, j, k - 1]
+                            viscosityzm = alpha * 0.0625 * e4 * e4 * np.sqrt(ymed[j] ** 3 / (self.g * self.mstar))
+                            e4 = energy[i, j, k] + energy[i, j - 1, k] + energy[i, j, k - 1] + energy[i, j - 1, k - 1]
+                            viscosityzmym = alpha * 0.0625 * e4 * e4 * np.sqrt(ymin[j] ** 3 / (self.g * self.mstar))
+                        else:
+                            pref = alpha * self.gamma * (self.gamma - 1.0)
+                            viscosity = pref * energy[i, j, k] / rho[i, j, k] * np.sqrt(ymed[j] ** 3 / (self.g * self.mstar))
+                            viscositym = pref * (
+                                energy[i, j, k] + energy[im, j, k] + energy[i, j - 1, k] + energy[im, j - 1, k]
+                            ) / (
+                                rho[i, j, k] + rho[im, j, k] + rho[i, j - 1, k] + rho[im, j - 1, k]
+                            ) * np.sqrt(ymin[j] ** 3 / (self.g * self.mstar))
+                            viscosityzm = pref * (
+                                energy[i, j, k] + energy[i, j, k - 1] + energy[im, j, k] + energy[im, j, k - 1]
+                            ) / (
+                                rho[i, j, k] + rho[i, j, k - 1] + rho[im, j, k] + rho[im, j, k - 1]
+                            ) * np.sqrt(ymed[j] ** 3 / (self.g * self.mstar))
+                            viscosityzmym = pref * (
+                                energy[i, j, k] + energy[i, j - 1, k] + energy[i, j, k - 1] + energy[i, j - 1, k - 1]
+                            ) / (
+                                rho[i, j, k] + rho[i, j - 1, k] + rho[i, j, k - 1] + rho[i, j - 1, k - 1]
+                            ) * np.sqrt(ymin[j] ** 3 / (self.g * self.mstar))
+                    else:
+                        viscosity = viscositym = viscosityzm = viscosityzmym = nu
 
-                    # Divergence (simplified)
-                    div_v = 0.0
-                    div_v *= 2.0 / 3.0
+                    surfx = 0.5 * (ymin[j + 1] ** 2 - ymin[j] ** 2) * (zmin[k + 1] - zmin[k])
+                    surfy = ymin[j] ** 2 * (np.cos(zmin[k]) - np.cos(zmin[k + 1])) * dx[i]
+                    surfy_p = ymin[j + 1] ** 2 * (np.cos(zmin[k]) - np.cos(zmin[k + 1])) * dx[i]
+                    surfz = 0.5 * (ymin[j + 1] ** 2 - ymin[j] ** 2) * np.sin(zmin[k]) * dx[i]
+                    surfz_p = 0.5 * (ymin[j + 1] ** 2 - ymin[j] ** 2) * np.sin(zmin[k + 1]) * dx[i]
+                    invvol = 3.0 / (ymin[j + 1] ** 3 - ymin[j] ** 3) / ((np.cos(zmin[k]) - np.cos(zmin[k + 1])) * dx[i])
 
-                    # Diagonal components with geometric terms
-                    self.tauxx[i, j, k] = nu * rho[i, j, k] * (2.0 * (vx[i+1, j, k] - vx[i-1, j, k]) / (2 * r * sin_theta) - div_v)
-                    self.tauxx[i, j, k] += nu * rho[i, j, k] * (vy[i, j+1, k] + vy[i, j-1, k]) / (2 * r)
-                    self.tauxx[i, j, k] += nu * rho[i, j, k] * (vz[i, j, k+1] + vz[i, j, k-1]) * cos_theta / (2 * r * sin_theta)
+                    div_v = (vx[ip, j, k] - vx[i, j, k]) * surfx
+                    div_v += vy[i, j + 1, k] * surfy_p - vy[i, j, k] * surfy
+                    div_v += vz[i, j, k + 1] * surfz_p - vz[i, j, k] * surfz
+                    div_v *= 2.0 / 3.0 * invvol
 
-                    self.tauyy[i, j, k] = nu * rho[i, j, k] * (2.0 * (vy[i, j+1, k] - vy[i, j-1, k]) / (2 * r) - div_v)
-                    self.tauzz[i, j, k] = nu * rho[i, j, k] * (2.0 * (vz[i, j, k+1] - vz[i, j, k-1]) / (2 * r) - div_v)
-                    self.tauzz[i, j, k] += nu * rho[i, j, k] * (vy[i, j+1, k] + vy[i, j-1, k]) / (2 * r)
+                    self.tauxx[i, j, k] = viscosity * rho[i, j, k] * (2.0 * (vx[ip, j, k] - vx[i, j, k]) / (dx[i] * ymed[j] * np.sin(zmed[k])) - div_v)
+                    self.tauxx[i, j, k] += viscosity * rho[i, j, k] * (vy[i, j + 1, k] + vy[i, j, k]) / ymed[j]
+                    self.tauxx[i, j, k] += viscosity * rho[i, j, k] * (vz[i, j, k + 1] + vz[i, j, k]) * np.cos(zmed[k]) / (np.sin(zmed[k]) * ymed[j])
 
-    def _compute_spherical_torch(self, rho, vx, vy, vz, ymed, zmed, nx, ny, nz):
-        """PyTorch implementation of spherical viscosity tensor."""
-        nu = self.nu
+                    self.tauyy[i, j, k] = viscosity * rho[i, j, k] * (2.0 * (vy[i, j + 1, k] - vy[i, j, k]) / (ymin[j + 1] - ymin[j]) - div_v)
+                    self.tauzz[i, j, k] = viscosity * rho[i, j, k] * (2.0 * (vz[i, j, k + 1] - vz[i, j, k]) / (ymed[j] * (zmin[k + 1] - zmin[k])) - div_v)
+                    self.tauzz[i, j, k] += viscosity * rho[i, j, k] * (vy[i, j, k] + vy[i, j + 1, k]) / ymed[j]
+
+                    rho4 = 0.25 * (rho[i, j, k] + rho[i, j, k - 1] + rho[im, j, k] + rho[im, j, k - 1])
+                    self.tauxz[i, j, k] = viscosityzm * rho4 * (
+                        (vx[i, j, k] / np.sin(zmed[k]) - vx[i, j, k - 1] / np.sin(zmed[k - 1])) * np.sin(zmin[k]) / (ymed[j] * (zmed[k] - zmed[k - 1]))
+                        + (vz[i, j, k] - vz[im, j, k]) / dx[i] / (np.sin(zmin[k]) * ymed[j])
+                    )
+
+                    rho4 = 0.25 * (rho[i, j, k] + rho[im, j, k] + rho[i, j - 1, k] + rho[im, j - 1, k])
+                    self.tauyx[i, j, k] = viscositym * rho4 * (
+                        (vy[i, j, k] - vy[im, j, k]) / dx[i] / (ymin[j] * np.sin(zmed[k]))
+                        + (vx[i, j, k] - vx[i, j - 1, k]) / (ymed[j] - ymed[j - 1])
+                        - 0.5 * (vx[i, j, k] + vx[i, j - 1, k]) / ymin[j]
+                    )
+
+                    rho4 = 0.25 * (rho[i, j, k] + rho[i, j - 1, k] + rho[i, j, k - 1] + rho[i, j - 1, k - 1])
+                    self.tauzy[i, j, k] = viscosityzmym * rho4 * (
+                        (vz[i, j, k] - vz[i, j - 1, k]) / (ymed[j] - ymed[j - 1])
+                        - 0.5 * (vz[i, j, k] + vz[i, j - 1, k]) / ymin[j]
+                        + (vy[i, j, k] - vy[i, j, k - 1]) / (ymin[j] * (zmed[k] - zmed[k - 1]))
+                    )
+
+    def _compute_spherical_torch(self, rho, vx, vy, vz, energy):
+        """PyTorch implementation of visctensor_sph.c."""
         device = rho.device
         dtype = rho.dtype
+        dx = torch.as_tensor(self.grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
+        ymed = torch.as_tensor(self.grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+        ymin = torch.as_tensor(self.grid.ymin, device=device, dtype=dtype).view(1, -1, 1)
+        zmed = torch.as_tensor(self.grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        zmin = torch.as_tensor(self.grid.zmin, device=device, dtype=dtype).view(1, 1, -1)
 
-        # Create coordinate tensors
-        r = torch.tensor(ymed, device=device, dtype=dtype).view(1, -1, 1)
-        theta = torch.tensor(zmed, device=device, dtype=dtype).view(1, 1, -1)
-        sin_theta = torch.sin(theta)
+        j_slice = slice(1, -1)
+        k_slice = slice(1, -1)
+        vx_xp = torch.roll(vx, -1, dims=0)
+        vx_xm = torch.roll(vx, 1, dims=0)
+        vy_yp = vy[:, 2:, 1:-1]
+        vz_zp = vz[:, 1:-1, 2:]
+        rho_cur = rho[:, 1:-1, 1:-1]
 
-        # Velocity gradients
-        dvx_dx = (torch.roll(vx, -1, dims=0) - torch.roll(vx, 1, dims=0)) / (2.0 * r * sin_theta)
-        dvy_dy = (torch.roll(vy, -1, dims=1) - torch.roll(vy, 1, dims=1)) / (2.0 * r)
+        sxi = dx
+        sxj = 0.5 * (ymin[:, 1:, :] ** 2 - ymin[:, :-1, :] ** 2)
+        syj = ymin[:, :-1, :] ** 2
+        szj = sxj
+        sxk = zmin[:, :, 1:] - zmin[:, :, :-1]
+        syk = torch.cos(zmin[:, :, :-1]) - torch.cos(zmin[:, :, 1:])
+        szk = torch.sin(zmin[:, :, :-1])
+        invvj = 3.0 / (ymin[:, 1:, :] ** 3 - ymin[:, :-1, :] ** 3)
 
-        # Divergence (simplified)
-        div_v = (dvx_dx + dvy_dy) * 2.0 / 3.0
+        surfx = sxj[:, 1:-1, :] * sxk[:, :, 1:-1]
+        surfy = syj[:, 1:-1, :] * syk[:, :, 1:-1] * sxi
+        surfy_p = syj[:, 2:, :] * syk[:, :, 1:-1] * sxi
+        surfz = szj[:, 1:-1, :] * szk[:, :, 1:-1] * sxi
+        surfz_p = szj[:, 1:-1, :] * szk[:, :, 2:] * sxi
+        invvol = invvj[:, 1:-1, :] / (syk[:, :, 1:-1] * sxi)
 
-        # Diagonal components
-        self.tauxx.copy_(nu * rho * (2.0 * dvx_dx - div_v + (vy + vz * torch.cos(theta) / torch.sin(theta)) / r))
+        div_v = (vx_xp[:, 1:-1, 1:-1] - vx[:, 1:-1, 1:-1]) * surfx
+        div_v = div_v + vy_yp * surfy_p - vy[:, 1:-1, 1:-1] * surfy
+        div_v = div_v + vz_zp * surfz_p - vz[:, 1:-1, 1:-1] * surfz
+        div_v = div_v * (2.0 / 3.0) * invvol
+
+        ymed_cur = ymed[:, 1:-1, :]
+        ymed_prev = ymed[:, :-2, :]
+        ymin_face = ymin[:, 1:-2, :]
+        zmed_cur = zmed[:, :, 1:-1]
+        zmed_prev = zmed[:, :, :-2]
+        zmin_face = zmin[:, :, 1:-2]
+        inv_diff_x = 1.0 / dx
+
+        if self.alpha > 0.0 and energy is not None:
+            e = energy
+            if not self.params.get('ADIABATIC', False):
+                viscosity = self.alpha * e[:, 1:-1, 1:-1] * e[:, 1:-1, 1:-1] * torch.sqrt(ymed_cur ** 3 / (self.g * self.mstar))
+                e4 = e[:, 1:-1, 1:-1] + torch.roll(e, 1, 0)[:, 1:-1, 1:-1] + e[:, :-2, 1:-1] + torch.roll(e, 1, 0)[:, :-2, 1:-1]
+                viscositym = self.alpha * 0.0625 * e4 * e4 * torch.sqrt(ymin_face ** 3 / (self.g * self.mstar))
+                e4 = e[:, 1:-1, 1:-1] + e[:, 1:-1, :-2] + torch.roll(e, 1, 0)[:, 1:-1, 1:-1] + torch.roll(e, 1, 0)[:, 1:-1, :-2]
+                viscosityzm = self.alpha * 0.0625 * e4 * e4 * torch.sqrt(ymed_cur ** 3 / (self.g * self.mstar))
+                e4 = e[:, 1:-1, 1:-1] + e[:, :-2, 1:-1] + e[:, 1:-1, :-2] + e[:, :-2, :-2]
+                viscosityzmym = self.alpha * 0.0625 * e4 * e4 * torch.sqrt(ymin_face ** 3 / (self.g * self.mstar))
+            else:
+                pref = self.alpha * self.gamma * (self.gamma - 1.0)
+                viscosity = pref * e[:, 1:-1, 1:-1] / rho_cur * torch.sqrt(ymed_cur ** 3 / (self.g * self.mstar))
+                viscositym = pref * (
+                    e[:, 1:-1, 1:-1] + torch.roll(e, 1, 0)[:, 1:-1, 1:-1] + e[:, :-2, 1:-1] + torch.roll(e, 1, 0)[:, :-2, 1:-1]
+                ) / (
+                    rho_cur + torch.roll(rho, 1, 0)[:, 1:-1, 1:-1] + rho[:, :-2, 1:-1] + torch.roll(rho, 1, 0)[:, :-2, 1:-1]
+                ) * torch.sqrt(ymin_face ** 3 / (self.g * self.mstar))
+                viscosityzm = pref * (
+                    e[:, 1:-1, 1:-1] + e[:, 1:-1, :-2] + torch.roll(e, 1, 0)[:, 1:-1, 1:-1] + torch.roll(e, 1, 0)[:, 1:-1, :-2]
+                ) / (
+                    rho_cur + rho[:, 1:-1, :-2] + torch.roll(rho, 1, 0)[:, 1:-1, 1:-1] + torch.roll(rho, 1, 0)[:, 1:-1, :-2]
+                ) * torch.sqrt(ymed_cur ** 3 / (self.g * self.mstar))
+                viscosityzmym = pref * (
+                    e[:, 1:-1, 1:-1] + e[:, :-2, 1:-1] + e[:, 1:-1, :-2] + e[:, :-2, :-2]
+                ) / (
+                    rho_cur + rho[:, :-2, 1:-1] + rho[:, 1:-1, :-2] + rho[:, :-2, :-2]
+                ) * torch.sqrt(ymin_face ** 3 / (self.g * self.mstar))
+        else:
+            viscosity = viscositym = viscosityzm = viscosityzmym = torch.full_like(rho_cur, self.nu)
+
+        self.tauxx[:, j_slice, k_slice] = viscosity * rho_cur * (
+            2.0 * (vx_xp[:, 1:-1, 1:-1] - vx[:, 1:-1, 1:-1]) / (dx * ymed_cur * torch.sin(zmed_cur)) - div_v
+        )
+        self.tauxx[:, j_slice, k_slice] += viscosity * rho_cur * (vy[:, 2:, 1:-1] + vy[:, 1:-1, 1:-1]) / ymed_cur
+        self.tauxx[:, j_slice, k_slice] += viscosity * rho_cur * (vz[:, 1:-1, 2:] + vz[:, 1:-1, 1:-1]) * torch.cos(zmed_cur) / (torch.sin(zmed_cur) * ymed_cur)
+
+        self.tauyy[:, j_slice, k_slice] = viscosity * rho_cur * (
+            2.0 * (vy[:, 2:, 1:-1] - vy[:, 1:-1, 1:-1]) / (ymin[:, 2:-1, :] - ymin[:, 1:-2, :]) - div_v
+        )
+        self.tauzz[:, j_slice, k_slice] = viscosity * rho_cur * (
+            2.0 * (vz[:, 1:-1, 2:] - vz[:, 1:-1, 1:-1]) / (ymed_cur * (zmin[:, :, 2:-1] - zmin[:, :, 1:-2])) - div_v
+        )
+        self.tauzz[:, j_slice, k_slice] += viscosity * rho_cur * (vy[:, 1:-1, 1:-1] + vy[:, 2:, 1:-1]) / ymed_cur
+
+        rho4 = 0.25 * (rho_cur + rho[:, 1:-1, :-2] + torch.roll(rho, 1, 0)[:, 1:-1, 1:-1] + torch.roll(rho, 1, 0)[:, 1:-1, :-2])
+        self.tauxz[:, j_slice, k_slice] = viscosityzm * rho4 * (
+            (vx[:, 1:-1, 1:-1] / torch.sin(zmed_cur) - vx[:, 1:-1, :-2] / torch.sin(zmed_prev)) * torch.sin(zmin_face) / (ymed_cur * (zmed_cur - zmed_prev))
+            + (vz[:, 1:-1, 1:-1] - torch.roll(vz, 1, 0)[:, 1:-1, 1:-1]) * inv_diff_x / (torch.sin(zmin_face) * ymed_cur)
+        )
+
+        rho4 = 0.25 * (rho_cur + torch.roll(rho, 1, 0)[:, 1:-1, 1:-1] + rho[:, :-2, 1:-1] + torch.roll(rho, 1, 0)[:, :-2, 1:-1])
+        self.tauyx[:, j_slice, k_slice] = viscositym * rho4 * (
+            (vy[:, 1:-1, 1:-1] - torch.roll(vy, 1, 0)[:, 1:-1, 1:-1]) * inv_diff_x / (ymin_face * torch.sin(zmed_cur))
+            + (vx[:, 1:-1, 1:-1] - vx[:, :-2, 1:-1]) / (ymed_cur - ymed_prev)
+            - 0.5 * (vx[:, 1:-1, 1:-1] + vx[:, :-2, 1:-1]) / ymin_face
+        )
+
+        rho4 = 0.25 * (rho_cur + rho[:, :-2, 1:-1] + rho[:, 1:-1, :-2] + rho[:, :-2, :-2])
+        self.tauzy[:, j_slice, k_slice] = viscosityzmym * rho4 * (
+            (vz[:, 1:-1, 1:-1] - vz[:, :-2, 1:-1]) / (ymed_cur - ymed_prev)
+            - 0.5 * (vz[:, 1:-1, 1:-1] + vz[:, :-2, 1:-1]) / ymin_face
+            + (vy[:, 1:-1, 1:-1] - vy[:, 1:-1, :-2]) / (ymin_face * (zmed_cur - zmed_prev))
+        )
 
 
 def compute_viscosity_tensor(

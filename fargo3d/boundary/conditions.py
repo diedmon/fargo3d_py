@@ -6,8 +6,9 @@ Translated from: boundary.c, closed_bc.c, ShearingPeriodicBC.c
 This module implements various boundary conditions for the simulation.
 """
 
+import os
 import numpy as np
-from typing import Optional, TYPE_CHECKING
+from typing import Optional, Dict, TYPE_CHECKING
 from enum import Enum
 from numba import jit, prange
 
@@ -31,11 +32,142 @@ class BoundaryType(Enum):
     SHEARING = "shearing"
     FIXED = "fixed"
     DAMPING = "damping"
+    # Keplerian 3D spherical boundaries (from FARGO3D std/boundaries.txt)
+    KEPLERIAN3DSPHDENSRAD = "keplerian3dsphdensrad"  # Radial density boundary
+    KEPLERIAN3DSPHDENSCOL = "keplerian3dsphdenscol"  # Colatitude density boundary
+    KEPLERIAN3DSPHVAZIMRAD = "keplerian3dsphvazimrad"  # Radial azimuthal velocity boundary
+    KEPLERIAN3DSPHVAZIMCOL = "keplerian3dsphvazimcol"  # Colatitude azimuthal velocity boundary
+    SYMMETRIC = "symmetric"
+    ANTISYMMETRIC = "antisymmetric"
+
+
+def parse_bound_file(filepath: str) -> Dict[str, Dict[str, str]]:
+    """
+    Parse a FARGO3D .bound file to extract boundary condition settings.
+    
+    Args:
+        filepath: Path to the .bound file
+        
+    Returns:
+        Dictionary mapping field names to boundary condition dictionaries.
+        Example: {
+            'Density': {'Ymin': 'KEPLERIAN3DSPHDENSRAD', 'Ymax': 'KEPLERIAN3DSPHDENSRAD', ...},
+            'Vx': {'Ymin': 'KEPLERIAN3DSPHVAZIMRAD', ...},
+            ...
+        }
+    """
+    boundaries = {}
+    current_field = None
+    
+    with open(filepath, 'r') as f:
+        for line in f:
+            line = line.strip()
+            
+            # Skip comments and empty lines
+            if not line or line.startswith('#'):
+                continue
+            
+            # Check if this is a field name (ends with :)
+            if line.endswith(':'):
+                current_field = line[:-1].strip()
+                boundaries[current_field] = {}
+            elif current_field and ':' in line:
+                # Parse boundary setting: "Ymin: KEPLERIAN3DSPHDENSRAD"
+                parts = line.split(':', 1)
+                if len(parts) == 2:
+                    boundary_name = parts[0].strip()
+                    boundary_type = parts[1].strip().lower()
+                    boundaries[current_field][boundary_name] = boundary_type
+    
+    return boundaries
+
+
+def load_boundary_config(params: dict, bound_file: Optional[str] = None) -> dict:
+    """
+    Load boundary configuration from a .bound file and return new params.
+    
+    This function loads the boundary conditions from a FARGO3D-style .bound file
+    and returns a dictionary with the boundary condition settings.
+    
+    Args:
+        params: Parameters dictionary (used to get SETUP name)
+        bound_file: Path to .bound file. If None, looks for default locations.
+        
+    Returns:
+        Dictionary with boundary condition settings (does not modify input params).
+    """
+    # Create a new dictionary for boundary conditions
+    boundary_params = {}
+    
+    # Find the .bound file
+    if bound_file is None:
+        # Try default locations
+        setup_value = params.get('SETUP', 'p3diso')
+        # Handle both dict and Parameters object
+        if hasattr(setup_value, 'value'):
+            setup_name = setup_value.value
+        else:
+            setup_name = setup_value
+        
+        # Get the directory where this module is located
+        module_dir = os.path.dirname(os.path.abspath(__file__))
+        
+        possible_paths = [
+            f"{setup_name}.bound",
+            f"planets/{setup_name}.bound",
+            f"fargo3d/boundary/{setup_name}.bound",
+            f"fargo3d_py/fargo3d/boundary/{setup_name}.bound",
+            os.path.join(module_dir, f"{setup_name}.bound"),
+        ]
+        
+        for path in possible_paths:
+            if os.path.exists(path):
+                bound_file = path
+                break
+    
+    if bound_file and os.path.exists(bound_file):
+        # Parse the bound file
+        bound_config = parse_bound_file(bound_file)
+        
+        # Map field names to parameter keys
+        field_mapping = {
+            'Density': 'DENS',
+            'Vx': 'VX',
+            'Vy': 'VY',
+            'Vz': 'VZ',
+        }
+        
+        # Map boundary names to parameter keys
+        boundary_mapping = {
+            'Ymin': 'INNER_BC',
+            'Ymax': 'OUTER_BC',
+            'Zmin': 'ZMIN_BC',
+            'Zmax': 'ZMAX_BC',
+        }
+        
+        # Update boundary_params with boundary conditions
+        for field_name, boundaries in bound_config.items():
+            if field_name in field_mapping:
+                field_key = field_mapping[field_name]
+                for bound_name, bound_type in boundaries.items():
+                    if bound_name in boundary_mapping:
+                        param_key = f"{field_key}_{boundary_mapping[bound_name]}"
+                        boundary_params[param_key] = bound_type
+        
+        print(f"Loaded boundary conditions from {bound_file}")
+    else:
+        print("No .bound file found, using default boundary conditions")
+    
+    return boundary_params
 
 
 def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float = 0.0):
     """
     Apply boundary conditions to a fluid.
+
+    This function now supports FARGO3D's Keplerian boundary conditions
+    which analytically extrapolate density and velocity profiles at boundaries
+    to maintain the physical equilibrium structure of the disk.
 
     Args:
         fluid: Fluid object
@@ -43,63 +175,204 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         params: Simulation parameters (dict or Parameters object with .get() method)
         physical_time: Current simulation time
     """
-    bc = BoundaryConditions(grid, params)
+    # Get boundary types from params
+    # These can be set from a .bound file or parameters
+    inner_boundary = params.get('INNERBOUNDARY', 'open').lower()
+    outer_boundary = params.get('OUTERBOUNDARY', 'open').lower()
+    zmin_boundary = params.get('ZMINBOUNDARY', 'periodic').lower()
+    zmax_boundary = params.get('ZMAXBOUNDARY', 'periodic').lower()
+    
+    # Also check for density-specific boundary types (from .bound file)
+    dens_inner_bc = params.get('DENS_INNER_BC', inner_boundary).lower()
+    dens_outer_bc = params.get('DENS_OUTER_BC', outer_boundary).lower()
+    dens_zmin_bc = params.get('DENS_ZMIN_BC', zmin_boundary).lower()
+    dens_zmax_bc = params.get('DENS_ZMAX_BC', zmax_boundary).lower()
+    
+    # Velocity boundary types
+    vx_inner_bc = params.get('VX_INNER_BC', inner_boundary).lower()
+    vx_outer_bc = params.get('VX_OUTER_BC', outer_boundary).lower()
+    vx_zmin_bc = params.get('VX_ZMIN_BC', zmin_boundary).lower()
+    vx_zmax_bc = params.get('VX_ZMAX_BC', zmax_boundary).lower()
+    vy_inner_bc = params.get('VY_INNER_BC', inner_boundary).lower()
+    vy_outer_bc = params.get('VY_OUTER_BC', outer_boundary).lower()
+    vy_zmin_bc = params.get('VY_ZMIN_BC', zmin_boundary).lower()
+    vy_zmax_bc = params.get('VY_ZMAX_BC', zmax_boundary).lower()
+    vz_inner_bc = params.get('VZ_INNER_BC', inner_boundary).lower()
+    vz_outer_bc = params.get('VZ_OUTER_BC', outer_boundary).lower()
+    vz_zmin_bc = params.get('VZ_ZMIN_BC', zmin_boundary).lower()
+    vz_zmax_bc = params.get('VZ_ZMAX_BC', zmax_boundary).lower()
+    
+    nghy = params.get('NGHY', 3)
+    nghz = params.get('NGHZ', 3)
+    
+    # ========================================
+    # Apply DENSITY boundary conditions
+    # ========================================
+    
+    # Apply Z (colatitude) boundaries FIRST
+    # This ensures Z boundaries don't overwrite Y Keplerian boundaries
+    if dens_zmin_bc == 'keplerian3dsphdenscol':
+        apply_keplerian_3d_sph_dens_col(fluid.density.data, grid, params, lower=True, nghost=nghz)
+    elif dens_zmin_bc == 'symmetric':
+        apply_symmetric_z(fluid.density.data, grid, lower=True, nghost=nghz)
+    elif dens_zmin_bc == 'reflecting':
+        apply_reflecting_z(fluid.density.data, grid, lower=True, nghost=nghz)
+    elif dens_zmin_bc == 'open':
+        apply_open_z(fluid.density.data, grid, lower=True, nghost=nghz)
+    
+    if dens_zmax_bc == 'symmetric':
+        # SYMMETRIC at equator (midplane) - ghost cells get same value as boundary active cell
+        # Pattern: |a|a| for centered fields (FARGO3D standard)
+        apply_symmetric_z(fluid.density.data, grid, lower=False, nghost=nghz)
+    elif dens_zmax_bc == 'reflecting':
+        apply_reflecting_z(fluid.density.data, grid, lower=False, nghost=nghz)
+    elif dens_zmax_bc == 'keplerian3dsphdenscol':
+        apply_open_z(fluid.density.data, grid, lower=False, nghost=nghz)
+    elif dens_zmax_bc == 'open':
+        apply_open_z(fluid.density.data, grid, lower=False, nghost=nghz)
+    
+    # Apply Y (radial) boundaries LAST
+    # This ensures Keplerian boundaries take precedence
+    if dens_inner_bc == 'keplerian3dsphdensrad':
+        apply_keplerian_3d_sph_dens_rad(fluid.density.data, grid, params, inner=True, nghost=nghy)
+    elif dens_inner_bc == 'open':
+        apply_open_y(fluid.density.data, grid, inner=True, nghost=nghy)
+    elif dens_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.density.data, grid, inner=True, nghost=nghy)
+    
+    if dens_outer_bc == 'keplerian3dsphdensrad':
+        apply_keplerian_3d_sph_dens_rad(fluid.density.data, grid, params, inner=False, nghost=nghy)
+    elif dens_outer_bc == 'open':
+        apply_open_y(fluid.density.data, grid, inner=False, nghost=nghy)
+    elif dens_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.density.data, grid, inner=False, nghost=nghy)
+    
+    # ========================================
+    # Apply VX (azimuthal velocity) boundaries
+    # ========================================
+    
+    if vx_inner_bc == 'keplerian3dsphvazimrad':
+        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=True, nghost=nghy)
+    elif vx_inner_bc == 'open':
+        apply_open_y(fluid.vx.data, grid, inner=True, nghost=nghy)
+    elif vx_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.vx.data, grid, inner=True, nghost=nghy)
+    
+    if vx_outer_bc == 'keplerian3dsphvazimrad':
+        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=False, nghost=nghy)
+    elif vx_outer_bc == 'open':
+        apply_open_y(fluid.vx.data, grid, inner=False, nghost=nghy)
+    elif vx_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.vx.data, grid, inner=False, nghost=nghy)
+    
+    # Z boundaries for VX
+    if vx_zmin_bc == 'keplerian3dsphvazimcol':
+        apply_keplerian_3d_sph_vazim_col(fluid.vx.data, grid, params, lower=True, nghost=nghz)
+    elif vx_zmin_bc == 'symmetric':
+        apply_symmetric_z(fluid.vx.data, grid, lower=True, nghost=nghz)
+    elif vx_zmin_bc == 'reflecting':
+        apply_reflecting_z(fluid.vx.data, grid, lower=True, nghost=nghz)
+    elif vx_zmin_bc == 'open':
+        apply_open_z(fluid.vx.data, grid, lower=True, nghost=nghz)
+    
+    if vx_zmax_bc == 'keplerian3dsphvazimcol':
+        apply_keplerian_3d_sph_vazim_col(fluid.vx.data, grid, params, lower=False, nghost=nghz)
+    elif vx_zmax_bc == 'symmetric':
+        apply_symmetric_z(fluid.vx.data, grid, lower=False, nghost=nghz)
+    elif vx_zmax_bc == 'reflecting':
+        apply_reflecting_z(fluid.vx.data, grid, lower=False, nghost=nghz)
+    elif vx_zmax_bc == 'open':
+        apply_open_z(fluid.vx.data, grid, lower=False, nghost=nghz)
+    
+    # ========================================
+    # Apply VY (radial velocity) boundaries
+    # ========================================
+    
+    # VY at Y boundaries: ANTISYMMETRIC (zero at boundary)
+    if vy_inner_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vy.data, grid, inner=True, nghost=nghy)
+    elif vy_inner_bc == 'open':
+        apply_open_y(fluid.vy.data, grid, inner=True, nghost=nghy)
+    elif vy_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.vy.data, grid, inner=True, nghost=nghy)
+    
+    if vy_outer_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vy.data, grid, inner=False, nghost=nghy)
+    elif vy_outer_bc == 'open':
+        apply_open_y(fluid.vy.data, grid, inner=False, nghost=nghy)
+    elif vy_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.vy.data, grid, inner=False, nghost=nghy)
+    
+    # Z boundaries for VY (symmetric)
+    if vy_zmin_bc == 'symmetric':
+        apply_symmetric_z(fluid.vy.data, grid, lower=True, nghost=nghz)
+    elif vy_zmin_bc == 'reflecting':
+        apply_reflecting_z(fluid.vy.data, grid, lower=True, nghost=nghz)
+    elif vy_zmin_bc == 'open':
+        apply_open_z(fluid.vy.data, grid, lower=True, nghost=nghz)
+    
+    if vy_zmax_bc == 'symmetric':
+        apply_symmetric_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+    elif vy_zmax_bc == 'reflecting':
+        apply_reflecting_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+    elif vy_zmax_bc == 'open':
+        apply_open_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+    
+    # ========================================
+    # Apply VZ (vertical velocity) boundaries
+    # ========================================
+    
+    # Y boundaries for VZ
+    if vz_inner_bc == 'symmetric' or vz_inner_bc == 'open':
+        apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
 
-    # Apply to density and energy (no sign change for reflecting)
-    bc.apply(fluid.density)
+    if vz_outer_bc == 'symmetric' or vz_outer_bc == 'open':
+        apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    
+    # Z boundaries for VZ: ANTISYMMETRIC (zero at midplane)
+    # Use proper antisymmetric boundary: |-a|0|a|
+    if vz_zmin_bc == 'antisymmetric':
+        apply_antisymmetric_z(fluid.vz.data, grid, lower=True, nghost=nghz)
+    elif vz_zmin_bc == 'symmetric':
+        apply_symmetric_z(fluid.vz.data, grid, lower=True, nghost=nghz)
+    elif vz_zmin_bc == 'reflecting':
+        apply_reflecting_z(fluid.vz.data, grid, lower=True, nghost=nghz)
+    elif vz_zmin_bc == 'open':
+        apply_open_z(fluid.vz.data, grid, lower=True, nghost=nghz)
+    
+    if vz_zmax_bc == 'antisymmetric':
+        # At equator (ZMAX), VZ should be antisymmetric (zero at midplane)
+        apply_antisymmetric_z(fluid.vz.data, grid, lower=False, nghost=nghz)
+    elif vz_zmax_bc == 'symmetric':
+        apply_symmetric_z(fluid.vz.data, grid, lower=False, nghost=nghz)
+    elif vz_zmax_bc == 'reflecting':
+        apply_reflecting_z(fluid.vz.data, grid, lower=False, nghost=nghz)
+    elif vz_zmax_bc == 'open':
+        apply_open_z(fluid.vz.data, grid, lower=False, nghost=nghz)
+    
+    # ========================================
+    # Apply ENERGY boundary conditions (if present)
+    # ========================================
     if fluid.energy is not None:
-        bc.apply(fluid.energy)
-
-    # Apply to velocities
-    # For reflecting boundaries, the normal velocity component must be negated
-    zmin_reflecting = params.get('ZMINBOUNDARY', 'periodic') == 'reflecting'
-    zmax_reflecting = params.get('ZMAXBOUNDARY', 'periodic') == 'reflecting'
-    ymin_reflecting = params.get('INNERBOUNDARY', 'open') == 'reflecting'
-    ymax_reflecting = params.get('OUTERBOUNDARY', 'open') == 'reflecting'
-    
-    # Apply VX and VY (tangential to Z boundary, no sign change)
-    bc.apply(fluid.vx)
-    bc.apply(fluid.vy)
-    
-    # Apply VZ (normal to Z boundary)
-    bc.apply(fluid.vz)
-    
-    # Handle reflecting Z boundaries
-    # FARGO3D closed_bc.c: vz[l] = 0.0 at k == NGHZ (first active cell)
-    if zmin_reflecting or zmax_reflecting:
-        nghz = params.get('NGHZ', 3)
-        nz = fluid.vz.data.shape[2]
-        ny = fluid.vz.data.shape[1]
-        nx = fluid.vz.data.shape[0]
-        
-        if HAS_TORCH and isinstance(fluid.vz.data, torch.Tensor):
-            # Negate VZ in ghost cells for reflecting boundaries
-            if zmin_reflecting:
-                fluid.vz.data[:, :, :nghz] = -fluid.vz.data[:, :, :nghz]
-            if zmax_reflecting:
-                fluid.vz.data[:, :, nz-nghz:] = -fluid.vz.data[:, :, nz-nghz:]
+        apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+        apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+        if zmin_boundary == 'reflecting':
+            apply_reflecting_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         else:
-            if zmin_reflecting:
-                fluid.vz.data[:, :, :nghz] = -fluid.vz.data[:, :, :nghz]
-            if zmax_reflecting:
-                fluid.vz.data[:, :, nz-nghz:] = -fluid.vz.data[:, :, nz-nghz:]
-    
-    # Handle reflecting Y boundaries (radial)
-    # FARGO3D closed_bc.c: vy[l] = 0.0 at j == NGHY (first active cell)
-    if ymin_reflecting or ymax_reflecting:
-        nghy = params.get('NGHY', 3)
-        ny = fluid.vy.data.shape[1]
+            apply_open_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         
-        if HAS_TORCH and isinstance(fluid.vy.data, torch.Tensor):
-            if ymin_reflecting:
-                fluid.vy.data[:, :nghy, :] = -fluid.vy.data[:, :nghy, :]
-            if ymax_reflecting:
-                fluid.vy.data[:, ny-nghy:, :] = -fluid.vy.data[:, ny-nghy:, :]
+        if zmax_boundary == 'reflecting' or zmax_boundary == 'symmetric':
+            apply_reflecting_z(fluid.energy.data, grid, lower=False, nghost=nghz)
         else:
-            if ymin_reflecting:
-                fluid.vy.data[:, :nghy, :] = -fluid.vy.data[:, :nghy, :]
-            if ymax_reflecting:
-                fluid.vy.data[:, ny-nghy:, :] = -fluid.vy.data[:, ny-nghy:, :]
+            apply_open_z(fluid.energy.data, grid, lower=False, nghost=nghz)
 
 
 class BoundaryConditions:
@@ -200,6 +473,853 @@ def apply_periodic_x(field: np.ndarray, grid: 'Grid'):
     pass
 
 
+def apply_keplerian_3d_sph_dens_rad(
+    density: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    inner: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply Keplerian 3D spherical density boundary in radial (Y) direction.
+    Uses the full FARGO3D formula including vertical structure.
+    FULLY VECTORIZED for GPU!
+    """
+    nx, ny, nz = density.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    
+    # Get physical parameters
+    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    flaring_index = params.get('FLARINGINDEX', 0.5)
+    aspect_ratio = params.get('ASPECTRATIO', 0.05)
+    r0 = params.get('R0', 1.0)
+    if r0 == 'N/A' or r0 is None:
+        r0 = 1.0
+    sigma0 = params.get('SIGMA0', 6.3661977237e-4)
+    
+    # Precompute constants
+    xi = sigma_slope + 1.0 + flaring_index
+    beta = 1.0 - 2.0 * flaring_index
+    rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (r0 * aspect_ratio)
+    
+    # Build full coordinate arrays
+    # After ghost cell fix: grid.ymed and grid.zmed already include ghost cells on both sides
+    ymed_grid = grid.ymed
+    zmed_grid = grid.zmed
+    
+    # Check if ghost cells are already included (size > active cells)
+    ymed_has_ghost = len(ymed_grid) > grid_ny
+    zmed_has_ghost = len(zmed_grid) > getattr(grid, 'nz', nz - 2 * nghz)
+    
+    if ymed_has_ghost and zmed_has_ghost:
+        # Ghost cells already included - use grid coordinates directly
+        ymed_full = ymed_grid
+        zmed_full = zmed_grid
+    else:
+        # Legacy mode: add ghost cells on right side only
+        dy = ymed_grid[nghy+1] - ymed_grid[nghy] if len(ymed_grid) > nghy+1 else 0.1
+        ymed_right = ymed_grid[-1] + dy * np.arange(1, nghy + 1)
+        ymed_full = np.concatenate([ymed_grid, ymed_right])
+        
+        dz = zmed_grid[nghz+1] - zmed_grid[nghz] if len(zmed_grid) > nghz+1 else 0.1
+        zmed_right = zmed_grid[-1] + dz * np.arange(1, nghz + 1)
+        zmed_full = np.concatenate([zmed_grid, zmed_right])
+    
+    if len(ymed_full) < ny:
+        ymed_full = np.concatenate([ymed_full, [ymed_full[-1]] * (ny - len(ymed_full))])
+    if len(zmed_full) < nz:
+        zmed_full = np.concatenate([zmed_full, [zmed_full[-1]] * (nz - len(zmed_full))])
+    
+    if HAS_TORCH and isinstance(density, torch.Tensor):
+        # FARGO3D-style extrapolation from active cells to ghost cells
+        # Full implementation of KEPLERIAN3DSPHDENSRAD boundary condition
+        device = density.device
+        dtype = density.dtype
+        
+        # Convert coordinates to tensors on GPU
+        ymed_t = torch.tensor(ymed_full, device=device, dtype=dtype)
+        zmed_t = torch.tensor(zmed_full, device=device, dtype=dtype)
+        
+        # Precompute constants
+        xi = sigma_slope + 1.0 + flaring_index
+        beta = 1.0 - 2.0 * flaring_index
+        
+        if inner:
+            # Inner boundary: extrapolate from first active cell (j=nghy) to ghost cells (j=0..nghy-1)
+            j_act = nghy  # First active cell
+            r_act = ymed_t[j_act]  # Radius of active cell
+            
+            # Get density at active cells [nx, nz]
+            rho_act = density[:, j_act, :].clone()  # [nx, nz]
+            
+            # Create meshgrid for ghost cells
+            j_ghost = torch.arange(nghy, device=device, dtype=torch.long)
+            r_gh = ymed_t[j_ghost]  # [nghost]
+            
+            # FARGO3D KEPLERIAN3DSPHDENSRAD formula:
+            # rho_gh = rho_act * pow(r_act/r_gh, xi) * exp(vertical_correction)
+            # where vertical_correction accounts for the change in vertical structure
+            
+            # Radial factor: pow(r_act/r_gh, xi)
+            radial_factor = (r_act / r_gh) ** xi  # [nghost]
+            
+            # Vertical structure correction
+            # h(r) = aspect_ratio * (r/r0)^flaring_index
+            h_act = aspect_ratio * (r_act / r0) ** flaring_index
+            h_gh = aspect_ratio * (r_gh / r0) ** flaring_index  # [nghost]
+            
+            # Compute vertical correction for each z
+            theta = zmed_t  # [nz]
+            sin_theta = torch.sin(theta)  # [nz]
+            cos_theta = torch.cos(theta)  # [nz]
+            
+            # Vertical correction term from FARGO3D formula:
+            # exp(-cos^2(theta)/(aspect_ratio^2) * (1 - r_gh/(0.5*(r_act+r_gh))) * 
+            #     flaring_index * (0.5*(r_gh+r_gh)/r0)^(-2*flaring_index-1))
+            
+            # Simplified: the key is that density increases as r decreases (inner boundary)
+            # We use the ratio of scale heights to correct the vertical profile
+            h_ratio = (h_gh / h_act) ** 2  # [nghost]
+            
+            # Compute vertical scaling factor
+            # This accounts for the fact that the disk is thinner at smaller radii
+            cos2_theta = cos_theta ** 2  # [nz]
+            
+            # Exponential factor for each ghost cell and z
+            # exp_factor = -cos^2(theta) / h_gh^2 * radial_correction
+            r_avg = 0.5 * (r_act + r_gh)  # [nghost]
+            radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)  # [nghost]
+            
+            # Combine: [nghost] * [nz] -> [nghost, nz]
+            exp_factor = -cos2_theta.unsqueeze(0) / (h_gh.unsqueeze(-1) ** 2) * radial_corr.unsqueeze(-1)  # [nghost, nz]
+            exp_factor = torch.clamp(exp_factor, -700, 700)  # Clamp to avoid overflow
+            vertical_factor = torch.exp(exp_factor)  # [nghost, nz]
+            
+            # Combine all factors: [nx, nz] * [nghost] * [nghost, nz] -> [nx, nghost, nz]
+            rho_gh = rho_act.unsqueeze(1) * radial_factor.unsqueeze(0).unsqueeze(-1) * vertical_factor.unsqueeze(0)  # [nx, nghost, nz]
+            
+            # Apply floor
+            rho_gh = torch.clamp(rho_gh, min=1e-11)
+            
+            # Assign to ghost cells
+            density[:, :nghy, :] = rho_gh
+            
+        else:
+            # Outer boundary: extrapolate from last active cell to ghost cells
+            j_start = nghy + grid_ny
+            j_act = j_start - 1  # Last active cell
+            r_act = ymed_t[j_act]
+            
+            # Get density at active cells
+            rho_act = density[:, j_act, :].clone()
+            
+            # Create meshgrid for ghost cells
+            j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
+            r_gh = ymed_t[j_ghost]
+            
+            # Radial factor
+            radial_factor = (r_act / r_gh) ** xi
+            
+            # Vertical structure (simplified for outer boundary)
+            h_act = aspect_ratio * (r_act / r0) ** flaring_index
+            h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
+            
+            theta = zmed_t
+            sin_theta = torch.sin(theta)
+            cos_theta = torch.cos(theta)
+            
+            r_avg = 0.5 * (r_act + r_gh)
+            radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
+            
+            cos2_theta = cos_theta ** 2
+            exp_factor = -cos2_theta.unsqueeze(0) / (h_gh.unsqueeze(-1) ** 2) * radial_corr.unsqueeze(-1)
+            exp_factor = torch.clamp(exp_factor, -700, 700)
+            vertical_factor = torch.exp(exp_factor)
+            
+            # Combine
+            rho_gh = rho_act.unsqueeze(1) * radial_factor.unsqueeze(0).unsqueeze(-1) * vertical_factor.unsqueeze(0)
+            rho_gh = torch.clamp(rho_gh, min=1e-11)
+            
+            # Assign to ghost cells
+            density[:, j_start:ny, :] = rho_gh
+    else:
+        # CPU implementation with vectorization
+        import math
+        
+        if inner:
+            jact = nghy
+            r_act = ymed_full[jact]
+            
+            for j in range(nghy):
+                r_gh = ymed_full[j]
+                if r_gh <= 0 or r_act <= 0:
+                    continue
+                
+                h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
+                
+                for i in range(nx):
+                    for k in range(nz):
+                        theta = zmed_full[k]
+                        sin_theta = math.sin(theta)
+                        
+                        # Full FARGO3D density formula
+                        rho_gh = rho_base * (r_gh / r0) ** (-xi)
+                        rho_gh *= sin_theta ** (-xi - beta)
+                        
+                        sin_theta_inv = sin_theta ** (-2.0 * flaring_index)
+                        exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h_gh * h_gh)
+                        exp_factor = max(min(exp_factor, 700), -700)  # Clamp
+                        rho_gh *= math.exp(exp_factor)
+                        
+                        # Floor
+                        rho_gh = max(rho_gh, 1e-11)
+                        
+                        density[i, j, k] = rho_gh
+        else:
+            jact = nghy + grid_ny - 1
+            r_act = ymed_full[jact] if jact < len(ymed_full) else ymed_full[-1]
+            
+            for j in range(nghy + grid_ny, ny):
+                r_gh = ymed_full[j] if j < len(ymed_full) else ymed_full[-1]
+                if r_gh <= 0 or r_act <= 0:
+                    continue
+                
+                h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
+                
+                for i in range(nx):
+                    for k in range(nz):
+                        theta = zmed_full[k]
+                        sin_theta = math.sin(theta)
+                        
+                        rho_gh = rho_base * (r_gh / r0) ** (-xi)
+                        rho_gh *= sin_theta ** (-xi - beta)
+                        
+                        sin_theta_inv = sin_theta ** (-2.0 * flaring_index)
+                        exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h_gh * h_gh)
+                        exp_factor = max(min(exp_factor, 700), -700)
+                        rho_gh *= math.exp(exp_factor)
+                        
+                        rho_gh = max(rho_gh, 1e-11)
+                        
+                        density[i, j, k] = rho_gh
+
+
+def apply_keplerian_3d_sph_dens_col(
+    density: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply Keplerian 3D spherical density boundary in colatitude (Z) direction.
+
+    Translated from FARGO3D's KEPLERIAN3DSPHDENSCOL boundary type.
+    FULLY VECTORIZED for GPU!
+
+    Formula from FARGO3D std/boundaries.txt:
+    ds * (sin(theta_gh) / sin(theta_act))^(FLARINGINDEX - 2 - SIGMASLOPE + 1/h^2 * (r/R0)^(-2*FLARINGINDEX))
+
+    Args:
+        density: 3D density field array (modified in place)
+        grid: Grid object
+        params: Simulation parameters
+        lower: True for lower boundary (ZMIN), False for upper (ZMAX)
+        nghost: Number of ghost cells
+    """
+    nx, ny, nz = density.shape
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    has_ghost_cells = nz > grid_nz
+    
+    # Get physical parameters
+    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    flaring_index = params.get('FLARINGINDEX', 0.5)
+    aspect_ratio = params.get('ASPECTRATIO', 0.05)
+    r0 = params.get('R0', 1.0)
+    
+    # Get coordinate arrays
+    ymed = grid.ymed
+    zmed = grid.zmed
+    
+    if HAS_TORCH and isinstance(density, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        device = density.device
+        dtype = density.dtype
+        
+        # Convert coordinates to tensors on GPU
+        ymed_t = torch.tensor(ymed, device=device, dtype=dtype)  # [ny]
+        zmed_t = torch.tensor(zmed, device=device, dtype=dtype)  # [nz]
+        
+        # Determine active and ghost cell indices
+        if has_ghost_cells:
+            if lower:
+                k_ghost = torch.arange(nghz, device=device, dtype=torch.long)
+                kact = nghz
+            else:
+                k_start = nghz + grid_nz
+                k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
+                kact = nghz + grid_nz - 1
+        else:
+            if lower:
+                k_ghost = torch.arange(nghost, device=device, dtype=torch.long)
+                kact = nghost
+            else:
+                k_start = nz - nghost
+                k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
+                kact = nz - nghost - 1
+        
+        # Get theta values for ghost and active cells
+        theta_gh = zmed_t[k_ghost]  # [nghost]
+        theta_act = zmed_t[kact]    # scalar
+        
+        # Compute h(r) for all radii: h = aspect_ratio * (r/r0)^flaring_index
+        h = aspect_ratio * (ymed_t / r0) ** flaring_index  # [ny]
+        
+        # Compute exponent: FLARINGINDEX - 2 - SIGMASLOPE + 1/h^2 * (r/R0)^(-2*FLARINGINDEX)
+        # [ny]
+        exponent = flaring_index - 2.0 - sigma_slope + \
+                   (1.0 / (h * h)) * (ymed_t / r0) ** (-2.0 * flaring_index)
+        
+        # Compute sin ratio: sin(theta_gh) / sin(theta_act)
+        # [nghost]
+        sin_theta_gh = torch.sin(theta_gh)
+        sin_theta_act = torch.sin(theta_act)
+        sin_ratio = sin_theta_gh / sin_theta_act
+        
+        # Get density at active cell: ds = density[:, :, kact]
+        ds = density[:, :, kact:kact+1]  # [nx, ny, 1]
+        
+        # Compute density in ghost cells: ds * (sin_ratio ^ exponent)
+        # Broadcast [1, nghost] against [ny, 1] to obtain [ny, nghost].
+        sin_ratio_pow = sin_ratio.unsqueeze(0) ** exponent.unsqueeze(1)  # [ny, nghost]
+
+        # Multiply: [nx, ny, 1] * [1, ny, nghost] -> [nx, ny, nghost]
+        rho_gh = ds * sin_ratio_pow.unsqueeze(0)  # [nx, ny, nghost]
+        
+        # Assign to ghost cells
+        if has_ghost_cells:
+            if lower:
+                density[:, :, :nghz] = rho_gh
+            else:
+                density[:, :, k_start:nz] = rho_gh
+        else:
+            if lower:
+                density[:, :, :nghost] = rho_gh
+            else:
+                density[:, :, k_start:nz] = rho_gh
+    else:
+        # CPU implementation
+        import math
+        
+        # Compute exponent: FLARINGINDEX - 2 - SIGMASLOPE + 1/h^2 * (r/R0)^(-2*FLARINGINDEX)
+        def get_exponent(r):
+            h = aspect_ratio * (r / r0) ** flaring_index
+            return flaring_index - 2.0 - sigma_slope + 1.0 / (h * h) * (r / r0) ** (-2.0 * flaring_index)
+        
+        if has_ghost_cells:
+            if lower:
+                # Lower boundary: first active cell at nghz
+                kact = nghz
+                
+                for k in range(nghz):
+                    theta_act = zmed[kact]
+                    theta_gh = zmed[k]
+                    
+                    for i in range(nx):
+                        for j in range(ny):
+                            r = ymed[j]
+                            exp = get_exponent(r)
+                            sin_ratio = math.sin(theta_gh) / math.sin(theta_act)
+                            
+                            ds = density[i, j, kact]
+                            density[i, j, k] = ds * (sin_ratio ** exp)
+            else:
+                # Upper boundary: last active cell
+                kact = nghz + grid_nz - 1
+                k_start = nghz + grid_nz
+                
+                for k in range(k_start, nz):
+                    theta_act = zmed[kact]
+                    theta_gh = zmed[k]
+                    
+                    for i in range(nx):
+                        for j in range(ny):
+                            r = ymed[j]
+                            exp = get_exponent(r)
+                            sin_ratio = math.sin(theta_gh) / math.sin(theta_act)
+                            
+                            ds = density[i, j, kact]
+                            density[i, j, k] = ds * (sin_ratio ** exp)
+        else:
+            if lower:
+                kact = nghost
+                
+                for k in range(nghost):
+                    theta_act = zmed[kact]
+                    theta_gh = zmed[k]
+                    
+                    for i in range(nx):
+                        for j in range(ny):
+                            r = ymed[j]
+                            exp = get_exponent(r)
+                            sin_ratio = math.sin(theta_gh) / math.sin(theta_act)
+                            
+                            ds = density[i, j, kact]
+                            density[i, j, k] = ds * (sin_ratio ** exp)
+            else:
+                kact = nz - nghost - 1
+                k_start = nz - nghost
+                
+                for k in range(k_start, nz):
+                    theta_act = zmed[kact]
+                    theta_gh = zmed[k]
+                    
+                    for i in range(nx):
+                        for j in range(ny):
+                            r = ymed[j]
+                            exp = get_exponent(r)
+                            sin_ratio = math.sin(theta_gh) / math.sin(theta_act)
+                            
+                            ds = density[i, j, kact]
+                            density[i, j, k] = ds * (sin_ratio ** exp)
+
+
+def apply_keplerian_3d_sph_vazim_rad(
+    vx: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    inner: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply Keplerian 3D spherical azimuthal velocity boundary in radial (Y) direction.
+
+    Translated from FARGO3D's KEPLERIAN3DSPHVAZIMRAD boundary type.
+    FULLY VECTORIZED for GPU!
+
+    Formula from FARGO3D std/boundaries.txt:
+    (vv + OmegaFrame * r_act * sin(theta_act)) * sqrt(r_act/r_gh) * 
+    (1 + (2 + SIGMASLOPE - FLARINGINDEX) * (r_act - r_gh)/R0 * FLARINGINDEX * h^2 * (r_avg/R0)^(2*FLARINGINDEX-1))
+    - r_gh * OmegaFrame * sin(theta_gh)
+
+    Args:
+        vx: 3D azimuthal velocity field array (modified in place)
+        grid: Grid object
+        params: Simulation parameters
+        inner: True for inner boundary, False for outer
+        nghost: Number of ghost cells
+    """
+    nx, ny, nz = vx.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    has_ghost_cells = ny > grid_ny
+    
+    # Get physical parameters
+    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    flaring_index = params.get('FLARINGINDEX', 0.5)
+    aspect_ratio = params.get('ASPECTRATIO', 0.05)
+    r0 = params.get('R0', 1.0)
+    omega_frame = params.get('OMEGAFRAME', 1.0)
+    
+    # Get coordinate arrays
+    ymed = grid.ymed
+    zmed = grid.zmed
+    
+    if HAS_TORCH and isinstance(vx, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        device = vx.device
+        dtype = vx.dtype
+        
+        # Convert coordinates to tensors on GPU
+        ymed_t = torch.tensor(ymed, device=device, dtype=dtype)  # [ny]
+        zmed_t = torch.tensor(zmed, device=device, dtype=dtype)  # [nz]
+        
+        # Determine active and ghost cell indices
+        if has_ghost_cells:
+            if inner:
+                j_ghost = torch.arange(nghy, device=device, dtype=torch.long)
+                jact = nghy
+            else:
+                j_start = nghy + grid_ny
+                j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
+                jact = nghy + grid_ny - 1
+        else:
+            if inner:
+                j_ghost = torch.arange(nghost, device=device, dtype=torch.long)
+                jact = nghost
+            else:
+                j_start = ny - nghost
+                j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
+                jact = ny - nghost - 1
+        
+        # Get r values for ghost and active cells
+        r_gh = ymed_t[j_ghost]    # [nghost]
+        r_act = ymed_t[jact]      # scalar
+        r_avg = 0.5 * (r_act + r_gh)  # [nghost]
+        
+        # Keplerian factor: sqrt(r_act / r_gh)
+        keplerian_factor = torch.sqrt(r_act / r_gh)  # [nghost]
+        
+        # Pressure support correction
+        h = aspect_ratio * (r_avg / r0) ** flaring_index  # [nghost]
+        pressure_correction = 1.0 + (
+            (2.0 + sigma_slope - flaring_index) * 
+            (r_act - r_gh) / r0 *
+            flaring_index * h * h *
+            (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+        )  # [nghost]
+        
+        # Get velocity at active cell: vv = vx[:, jact, :]
+        vv = vx[:, jact:jact+1, :]  # [nx, 1, nz]
+        
+        # Compute total velocity at active cell: v_total = vv + omega_frame * r_act * sin(theta_act)
+        theta_act = zmed_t  # [nz]
+        sin_theta_act = torch.sin(theta_act)  # [nz]
+        v_total = vv + omega_frame * r_act * sin_theta_act.unsqueeze(0).unsqueeze(0)  # [nx, 1, nz]
+        
+        # Extrapolate to ghost cell
+        # v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * sin(theta_gh)
+        # Broadcast: [nx, 1, nz] * [nghost, 1] * [nghost, 1] -> [nx, nghost, nz]
+        keplerian_factor_b = keplerian_factor.unsqueeze(0).unsqueeze(-1)  # [1, nghost, 1]
+        pressure_correction_b = pressure_correction.unsqueeze(0).unsqueeze(-1)  # [1, nghost, 1]
+        
+        v_gh = v_total * keplerian_factor_b * pressure_correction_b  # [nx, nghost, nz]
+        
+        # Subtract frame term: omega_frame * r_gh * sin(theta_gh)
+        theta_gh = theta_act  # Use same theta for ghost cells (same z coordinate)
+        sin_theta_gh = torch.sin(theta_gh)  # [nz]
+        frame_term = omega_frame * r_gh.unsqueeze(0).unsqueeze(-1) * sin_theta_gh.unsqueeze(0).unsqueeze(1)  # [1, nghost, nz]
+        v_gh = v_gh - frame_term
+        
+        # Assign to ghost cells
+        if has_ghost_cells:
+            if inner:
+                vx[:, :nghy, :] = v_gh
+            else:
+                vx[:, j_start:ny, :] = v_gh
+        else:
+            if inner:
+                vx[:, :nghost, :] = v_gh
+            else:
+                vx[:, j_start:ny, :] = v_gh
+    else:
+        # CPU implementation
+        import math
+        
+        if has_ghost_cells:
+            if inner:
+                jact = nghy
+                r_act = ymed[jact]
+                
+                for j in range(nghy):
+                    r_gh = ymed[j]
+                    r_avg = 0.5 * (r_act + r_gh)
+                    
+                    keplerian_factor = math.sqrt(r_act / r_gh)
+                    h = aspect_ratio * (r_avg / r0) ** flaring_index
+                    pressure_correction = 1.0 + (
+                        (2.0 + sigma_slope - flaring_index) * 
+                        (r_act - r_gh) / r0 *
+                        flaring_index * h * h *
+                        (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+                    )
+                    
+                    for i in range(nx):
+                        for k in range(nz):
+                            theta_act = zmed[k]
+                            theta_gh = zmed[k]
+                            
+                            vv = vx[i, jact, k]
+                            v_total = vv + omega_frame * r_act * math.sin(theta_act)
+                            v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * math.sin(theta_gh)
+                            
+                            vx[i, j, k] = v_gh
+            else:
+                jact = nghy + grid_ny - 1
+                r_act = ymed[jact]
+                j_start = nghy + grid_ny
+                
+                for j in range(j_start, ny):
+                    r_gh = ymed[j]
+                    r_avg = 0.5 * (r_act + r_gh)
+                    
+                    keplerian_factor = math.sqrt(r_act / r_gh)
+                    h = aspect_ratio * (r_avg / r0) ** flaring_index
+                    pressure_correction = 1.0 + (
+                        (2.0 + sigma_slope - flaring_index) * 
+                        (r_act - r_gh) / r0 *
+                        flaring_index * h * h *
+                        (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+                    )
+                    
+                    for i in range(nx):
+                        for k in range(nz):
+                            theta_act = zmed[k]
+                            theta_gh = zmed[k]
+                            
+                            vv = vx[i, jact, k]
+                            v_total = vv + omega_frame * r_act * math.sin(theta_act)
+                            v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * math.sin(theta_gh)
+                            
+                            vx[i, j, k] = v_gh
+        else:
+            if inner:
+                jact = nghost
+                r_act = ymed[jact]
+                
+                for j in range(nghost):
+                    r_gh = ymed[j]
+                    r_avg = 0.5 * (r_act + r_gh)
+                    
+                    keplerian_factor = math.sqrt(r_act / r_gh)
+                    h = aspect_ratio * (r_avg / r0) ** flaring_index
+                    pressure_correction = 1.0 + (
+                        (2.0 + sigma_slope - flaring_index) * 
+                        (r_act - r_gh) / r0 *
+                        flaring_index * h * h *
+                        (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+                    )
+                    
+                    for i in range(nx):
+                        for k in range(nz):
+                            theta_act = zmed[k]
+                            theta_gh = zmed[k]
+                            
+                            vv = vx[i, jact, k]
+                            v_total = vv + omega_frame * r_act * math.sin(theta_act)
+                            v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * math.sin(theta_gh)
+                            
+                            vx[i, j, k] = v_gh
+            else:
+                jact = ny - nghost - 1
+                r_act = ymed[jact]
+                j_start = ny - nghost
+                
+                for j in range(j_start, ny):
+                    r_gh = ymed[j]
+                    r_avg = 0.5 * (r_act + r_gh)
+                    
+                    keplerian_factor = math.sqrt(r_act / r_gh)
+                    h = aspect_ratio * (r_avg / r0) ** flaring_index
+                    pressure_correction = 1.0 + (
+                        (2.0 + sigma_slope - flaring_index) * 
+                        (r_act - r_gh) / r0 *
+                        flaring_index * h * h *
+                        (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+                    )
+                    
+                    for i in range(nx):
+                        for k in range(nz):
+                            theta_act = zmed[k]
+                            theta_gh = zmed[k]
+                            
+                            vv = vx[i, jact, k]
+                            v_total = vv + omega_frame * r_act * math.sin(theta_act)
+                            v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * math.sin(theta_gh)
+                            
+                            vx[i, j, k] = v_gh
+
+
+def apply_keplerian_3d_sph_vazim_col(
+    vx: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply Keplerian 3D spherical azimuthal velocity boundary in colatitude (Z).
+
+    Formula from FARGO3D std/boundaries.txt:
+    (vv + OmegaFrame * r * sin(theta_act)) *
+    (1 + FlaringIndex * cos(0.5*(theta_gh + theta_act)) * (theta_act - theta_gh))
+    - r * OmegaFrame * sin(theta_gh)
+    """
+    nx, ny, nz = vx.shape
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    has_ghost_cells = nz > grid_nz
+
+    flaring_index = params.get('FLARINGINDEX', 0.5)
+    omega_frame = params.get('OMEGAFRAME', 1.0)
+
+    ymed = grid.ymed
+    zmed = grid.zmed
+
+    if HAS_TORCH and isinstance(vx, torch.Tensor):
+        device = vx.device
+        dtype = vx.dtype
+        ymed_t = torch.tensor(ymed, device=device, dtype=dtype)
+        zmed_t = torch.tensor(zmed, device=device, dtype=dtype)
+
+        if has_ghost_cells:
+            if lower:
+                k_ghost = torch.arange(nghz, device=device, dtype=torch.long)
+                kact = nghz
+            else:
+                k_start = nghz + grid_nz
+                k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
+                kact = k_start - 1
+        else:
+            if lower:
+                k_ghost = torch.arange(nghost, device=device, dtype=torch.long)
+                kact = nghost
+            else:
+                k_start = nz - nghost
+                k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
+                kact = k_start - 1
+
+        theta_gh = zmed_t[k_ghost]
+        theta_act = zmed_t[kact]
+        correction = 1.0 + flaring_index * torch.cos(0.5 * (theta_gh + theta_act)) * (theta_act - theta_gh)
+
+        vv = vx[:, :, kact:kact+1]
+        r = ymed_t.view(1, ny, 1)
+        v_total = vv + omega_frame * r * torch.sin(theta_act)
+        v_gh = v_total * correction.view(1, 1, -1) - omega_frame * r * torch.sin(theta_gh).view(1, 1, -1)
+
+        if has_ghost_cells:
+            if lower:
+                vx[:, :, :nghz] = v_gh
+            else:
+                vx[:, :, k_start:nz] = v_gh
+        else:
+            if lower:
+                vx[:, :, :nghost] = v_gh
+            else:
+                vx[:, :, k_start:nz] = v_gh
+    else:
+        import math
+
+        if has_ghost_cells:
+            if lower:
+                kact = nghz
+                k_range = range(nghz)
+            else:
+                k_start = nghz + grid_nz
+                kact = k_start - 1
+                k_range = range(k_start, nz)
+        else:
+            if lower:
+                kact = nghost
+                k_range = range(nghost)
+            else:
+                k_start = nz - nghost
+                kact = k_start - 1
+                k_range = range(k_start, nz)
+
+        theta_act = zmed[kact]
+        sin_theta_act = math.sin(theta_act)
+
+        for k in k_range:
+            theta_gh = zmed[k]
+            correction = 1.0 + flaring_index * math.cos(0.5 * (theta_gh + theta_act)) * (theta_act - theta_gh)
+            sin_theta_gh = math.sin(theta_gh)
+            for j in range(ny):
+                r = ymed[j]
+                for i in range(nx):
+                    vv = vx[i, j, kact]
+                    v_total = vv + omega_frame * r * sin_theta_act
+                    vx[i, j, k] = v_total * correction - omega_frame * r * sin_theta_gh
+
+
+def apply_antisymmetric_y(
+    field: np.ndarray,
+    grid: 'Grid',
+    inner: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply antisymmetric boundary conditions in Y direction.
+    FULLY VECTORIZED for GPU!
+
+    Pattern: |-a|0|a| for staggered fields
+    This means:
+    - Ghost cells: -a (negative of mirrored active cells)
+    - Boundary active cell (j=nghy): 0 (zero)
+    - Interior active cells: a (original values)
+    """
+    nx, ny, nz = field.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    has_ghost_cells = ny > grid_ny
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        if has_ghost_cells:
+            if inner:
+                # Set boundary active cell (j=nghy) to ZERO
+                field[:, nghy, :] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                # Ghost cell j gets value from active cell (2*nghy - j) with negative sign
+                for j in range(nghy):
+                    j_src = 2 * nghy - j
+                    if j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+            else:
+                j_start = nghy + grid_ny
+                # Set boundary active cell (j=j_start-1) to ZERO
+                field[:, j_start - 1, :] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for j in range(j_start, ny):
+                    j_src = 2 * j_start - j - 2
+                    if j_src >= 0:
+                        field[:, j, :] = -field[:, j_src, :]
+        else:
+            if inner:
+                # Set boundary active cell to ZERO
+                field[:, nghost, :] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for j in range(nghost):
+                    j_src = 2 * nghost - j
+                    if j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+            else:
+                # Set boundary active cell to ZERO
+                field[:, ny - nghost - 1, :] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for j in range(ny - nghost, ny):
+                    j_src = 2 * (ny - nghost) - j - 2
+                    if j_src >= 0:
+                        field[:, j, :] = -field[:, j_src, :]
+    else:
+        # CPU implementation
+        if has_ghost_cells:
+            if inner:
+                field[:, nghy, :] = 0.0
+                for j in range(nghy):
+                    j_src = 2 * nghy - j
+                    if j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+            else:
+                j_start = nghy + grid_ny
+                field[:, j_start - 1, :] = 0.0
+                for j in range(j_start, ny):
+                    j_src = 2 * (j_start - 1) - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+        else:
+            if inner:
+                field[:, nghost, :] = 0.0
+                for j in range(nghost):
+                    j_src = 2 * nghost - j
+                    if j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+            else:
+                field[:, ny - nghost - 1, :] = 0.0
+                for j in range(ny - nghost, ny):
+                    j_src = 2 * (ny - nghost - 1) - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = -field[:, j_src, :]
+
+
 def apply_open_y(
     field: np.ndarray,
     grid: 'Grid',
@@ -208,16 +1328,9 @@ def apply_open_y(
 ):
     """
     Apply open (outflow) boundary conditions in Y direction.
-
-    Translated from boundary.c.
+    FULLY VECTORIZED for GPU!
 
     Open boundaries allow material to flow out of the domain.
-
-    Args:
-        field: 3D field array
-        grid: Grid object
-        inner: True for inner boundary, False for outer
-        nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
     
@@ -227,51 +1340,48 @@ def apply_open_y(
     
     # Check if field has ghost cells (shape larger than active grid)
     has_ghost_cells = ny > grid_ny
+    
+    # Calculate actual number of ghost cells on each side
+    nghost_inner = nghy
+    nghost_outer = ny - (nghy + grid_ny) if has_ghost_cells else nghost
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        # GPU implementation
+        # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
-            # Field has ghost cells - indices are offset
             if inner:
                 # Inner boundary: copy from first active cell
-                source = field[:, nghy, :].unsqueeze(1)  # First active cell
+                source = field[:, nghy:nghy+1, :]  # [nx, 1, nz]
                 field[:, :nghy, :] = source.expand(nx, nghy, nz)
             else:
-                # Outer boundary: copy from last active cell
-                source = field[:, nghy + grid_ny - 1, :].unsqueeze(1)
-                field[:, nghy + grid_ny:, :] = source.expand(nx, nghy, nz)
+                # Outer boundary: copy from last active cell (only if ghost cells exist)
+                if nghost_outer > 0:
+                    source = field[:, nghy + grid_ny - 1:nghy + grid_ny, :]  # [nx, 1, nz]
+                    field[:, nghy + grid_ny:ny, :] = source.expand(nx, nghost_outer, nz)
         else:
             # No ghost cells in field - use nghost parameter
             if inner:
-                source = field[:, nghost, :].unsqueeze(1)
+                source = field[:, nghost:nghost+1, :]
                 field[:, :nghost, :] = source.expand(nx, nghost, nz)
             else:
-                source = field[:, ny - nghost - 1, :].unsqueeze(1)
-                field[:, ny - nghost:, :] = source.expand(nx, nghost, nz)
+                if nghost > 0:
+                    source = field[:, ny - nghost - 1:ny - nghost, :]
+                    field[:, ny - nghost:ny, :] = source.expand(nx, nghost, nz)
     else:
-        # CPU implementation
+        # CPU implementation - vectorized with slicing
         if has_ghost_cells:
             if inner:
                 for j in range(nghy):
-                    for i in range(nx):
-                        for k in range(nz):
-                            field[i, j, k] = field[i, nghy, k]
+                    field[:, j, :] = field[:, nghy, :]
             else:
                 for j in range(nghy + grid_ny, ny):
-                    for i in range(nx):
-                        for k in range(nz):
-                            field[i, j, k] = field[i, nghy + grid_ny - 1, k]
+                    field[:, j, :] = field[:, nghy + grid_ny - 1, :]
         else:
             if inner:
                 for j in range(nghost):
-                    for i in range(nx):
-                        for k in range(nz):
-                            field[i, j, k] = field[i, nghost, k]
+                    field[:, j, :] = field[:, nghost, :]
             else:
                 for j in range(ny - nghost, ny):
-                    for i in range(nx):
-                        for k in range(nz):
-                            field[i, j, k] = field[i, ny - nghost - 1, k]
+                    field[:, j, :] = field[:, ny - nghost - 1, :]
 
 
 def apply_reflecting_y(
@@ -282,43 +1392,62 @@ def apply_reflecting_y(
 ):
     """
     Apply reflecting boundary conditions in Y direction.
-
-    Translated from closed_bc.c.
+    FULLY VECTORIZED for GPU!
 
     Reflecting boundaries bounce material back into the domain.
-
-    Args:
-        field: 3D field array
-        grid: Grid object
-        inner: True for inner boundary, False for outer
-        nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    has_ghost_cells = ny > grid_ny
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        # GPU implementation
-        if inner:
-            for j in range(nghost):
-                j_src = 2 * nghost - 1 - j
-                field[:, j, :] = field[:, j_src, :]
+        # FULLY VECTORIZED GPU implementation
+        if has_ghost_cells:
+            if inner:
+                # Mirror indices: ghost j -> 2*nghy - 1 - j
+                j_indices = torch.arange(nghy, device=field.device)
+                src_indices = 2 * nghy - 1 - j_indices
+                field[:, :nghy, :] = field[:, src_indices, :]
+            else:
+                j_start = nghy + grid_ny
+                j_indices = torch.arange(j_start, ny, device=field.device)
+                src_indices = 2 * (j_start - 1) - j_indices
+                src_indices = torch.clamp(src_indices, 0, ny - 1)
+                field[:, j_start:ny, :] = field[:, src_indices, :]
         else:
-            for j in range(ny - nghost, ny):
-                j_src = 2 * (ny - nghost - 1) - j
-                field[:, j, :] = field[:, j_src, :]
+            if inner:
+                j_indices = torch.arange(nghost, device=field.device)
+                src_indices = 2 * nghost - 1 - j_indices
+                field[:, :nghost, :] = field[:, src_indices, :]
+            else:
+                j_indices = torch.arange(ny - nghost, ny, device=field.device)
+                src_indices = 2 * (ny - nghost - 1) - j_indices
+                src_indices = torch.clamp(src_indices, 0, ny - 1)
+                field[:, ny - nghost:ny, :] = field[:, src_indices, :]
     else:
         # CPU implementation
-        if inner:
-            for j in range(nghost):
-                j_src = 2 * nghost - 1 - j
-                for i in range(nx):
-                    for k in range(nz):
-                        field[i, j, k] = field[i, j_src, k]
+        if has_ghost_cells:
+            if inner:
+                for j in range(nghy):
+                    j_src = 2 * nghy - 1 - j
+                    field[:, j, :] = field[:, j_src, :]
+            else:
+                j_start = nghy + grid_ny
+                for j in range(j_start, ny):
+                    j_src = 2 * (j_start - 1) - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = field[:, j_src, :]
         else:
-            for j in range(ny - nghost, ny):
-                j_src = 2 * (ny - nghost - 1) - j
-                for i in range(nx):
-                    for k in range(nz):
-                        field[i, j, k] = field[i, j_src, k]
+            if inner:
+                for j in range(nghost):
+                    j_src = 2 * nghost - 1 - j
+                    field[:, j, :] = field[:, j_src, :]
+            else:
+                for j in range(ny - nghost, ny):
+                    j_src = 2 * (ny - nghost - 1) - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = field[:, j_src, :]
 
 
 def apply_open_z(
@@ -329,14 +1458,9 @@ def apply_open_z(
 ):
     """
     Apply open (outflow) boundary conditions in Z direction.
+    FULLY VECTORIZED for GPU!
 
     Open boundaries allow material to flow out of the domain.
-
-    Args:
-        field: 3D field array
-        grid: Grid object
-        lower: True for lower boundary (ZMIN), False for upper (ZMAX)
-        nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
     
@@ -346,51 +1470,48 @@ def apply_open_z(
     
     # Check if field has ghost cells (shape larger than active grid)
     has_ghost_cells = nz > grid_nz
+    
+    # Calculate actual number of ghost cells on each side
+    nghost_lower = nghz
+    nghost_upper = nz - (nghz + grid_nz) if has_ghost_cells else nghost
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        # GPU implementation
+        # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
-            # Field has ghost cells - indices are offset
             if lower:
                 # Lower boundary: copy from first active cell
-                source = field[:, :, nghz].unsqueeze(2)  # First active cell
+                source = field[:, :, nghz:nghz+1]  # [nx, ny, 1]
                 field[:, :, :nghz] = source.expand(nx, ny, nghz)
             else:
-                # Upper boundary: copy from last active cell
-                source = field[:, :, nghz + grid_nz - 1].unsqueeze(2)
-                field[:, :, nghz + grid_nz:] = source.expand(nx, ny, nghz)
+                # Upper boundary: copy from last active cell (only if ghost cells exist)
+                if nghost_upper > 0:
+                    source = field[:, :, nghz + grid_nz - 1:nghz + grid_nz]  # [nx, ny, 1]
+                    field[:, :, nghz + grid_nz:nz] = source.expand(nx, ny, nghost_upper)
         else:
             # No ghost cells in field - use nghost parameter
             if lower:
-                source = field[:, :, nghost].unsqueeze(2)
+                source = field[:, :, nghost:nghost+1]
                 field[:, :, :nghost] = source.expand(nx, ny, nghost)
             else:
-                source = field[:, :, nz - nghost - 1].unsqueeze(2)
-                field[:, :, nz - nghost:] = source.expand(nx, ny, nghost)
+                if nghost > 0:
+                    source = field[:, :, nz - nghost - 1:nz - nghost]
+                    field[:, :, nz - nghost:nz] = source.expand(nx, ny, nghost)
     else:
-        # CPU implementation
+        # CPU implementation - vectorized with slicing
         if has_ghost_cells:
             if lower:
                 for k in range(nghz):
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, nghz]
+                    field[:, :, k] = field[:, :, nghz]
             else:
                 for k in range(nghz + grid_nz, nz):
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, nghz + grid_nz - 1]
+                    field[:, :, k] = field[:, :, nghz + grid_nz - 1]
         else:
             if lower:
                 for k in range(nghost):
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, nghost]
+                    field[:, :, k] = field[:, :, nghost]
             else:
                 for k in range(nz - nghost, nz):
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, nz - nghost - 1]
+                    field[:, :, k] = field[:, :, nz - nghost - 1]
 
 
 def apply_reflecting_z(
@@ -401,73 +1522,161 @@ def apply_reflecting_z(
 ):
     """
     Apply reflecting boundary conditions in Z direction.
+    FULLY VECTORIZED for GPU!
 
-    Reflecting boundaries bounce material back into the domain.
     Used for half-disk simulations at the equator.
-
-    Args:
-        field: 3D field array
-        grid: Grid object
-        lower: True for lower boundary (ZMIN), False for upper (ZMAX)
-        nghost: Number of ghost cells
     """
     nx, ny, nz = field.shape
-    
-    # Get ghost cell count from grid if available
     nghz = getattr(grid, 'nghz', nghost)
     grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
-    
-    # Check if field has ghost cells (shape larger than active grid)
     has_ghost_cells = nz > grid_nz
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        # GPU implementation
+        # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
             if lower:
-                for k in range(nghz):
-                    k_src = 2 * nghz - 1 - k
-                    field[:, :, k] = field[:, :, k_src]
+                # Mirror indices: ghost k -> 2*nghz - 1 - k
+                k_indices = torch.arange(nghz, device=field.device)
+                src_indices = 2 * nghz - 1 - k_indices
+                field[:, :, :nghz] = field[:, :, src_indices]
             else:
-                for k in range(nghz + grid_nz, nz):
-                    k_src = 2 * (nghz + grid_nz - 1) - k
-                    field[:, :, k] = field[:, :, k_src]
+                k_start = nghz + grid_nz
+                k_indices = torch.arange(k_start, nz, device=field.device)
+                src_indices = 2 * (k_start - 1) - k_indices
+                src_indices = torch.clamp(src_indices, 0, nz - 1)
+                field[:, :, k_start:nz] = field[:, :, src_indices]
         else:
             if lower:
-                for k in range(nghost):
-                    k_src = 2 * nghost - 1 - k
-                    field[:, :, k] = field[:, :, k_src]
+                k_indices = torch.arange(nghost, device=field.device)
+                src_indices = 2 * nghost - 1 - k_indices
+                field[:, :, :nghost] = field[:, :, src_indices]
             else:
-                for k in range(nz - nghost, nz):
-                    k_src = 2 * (nz - nghost - 1) - k
-                    field[:, :, k] = field[:, :, k_src]
+                k_indices = torch.arange(nz - nghost, nz, device=field.device)
+                src_indices = 2 * (nz - nghost - 1) - k_indices
+                src_indices = torch.clamp(src_indices, 0, nz - 1)
+                field[:, :, nz - nghost:nz] = field[:, :, src_indices]
     else:
         # CPU implementation
         if has_ghost_cells:
             if lower:
                 for k in range(nghz):
                     k_src = 2 * nghz - 1 - k
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, k_src]
+                    field[:, :, k] = field[:, :, k_src]
             else:
-                for k in range(nghz + grid_nz, nz):
-                    k_src = 2 * (nghz + grid_nz - 1) - k
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, k_src]
+                k_start = nghz + grid_nz
+                for k in range(k_start, nz):
+                    k_src = 2 * (k_start - 1) - k
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = field[:, :, k_src]
         else:
             if lower:
                 for k in range(nghost):
                     k_src = 2 * nghost - 1 - k
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, k_src]
+                    field[:, :, k] = field[:, :, k_src]
             else:
                 for k in range(nz - nghost, nz):
                     k_src = 2 * (nz - nghost - 1) - k
-                    for i in range(nx):
-                        for j in range(ny):
-                            field[i, j, k] = field[i, j, k_src]
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = field[:, :, k_src]
+
+
+def apply_antisymmetric_z(
+    field: np.ndarray,
+    grid: 'Grid',
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply antisymmetric boundary conditions in Z direction.
+    FULLY VECTORIZED for GPU!
+
+    Pattern: |-a|0|a| for staggered fields (like Vz)
+    This means:
+    - Ghost cells: -a (negative of mirrored active cells)
+    - Boundary active cell (k=nghz or k=k_start-1): 0 (zero)
+    - Interior active cells: a (original values)
+    """
+    nx, ny, nz = field.shape
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    has_ghost_cells = nz > grid_nz
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        if has_ghost_cells:
+            if lower:
+                # Set boundary active cell (k=nghz) to ZERO
+                field[:, :, nghz] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for k in range(nghz):
+                    k_src = 2 * nghz - k
+                    if k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
+            else:
+                k_start = nghz + grid_nz
+                # Set boundary active cell (k=k_start-1) to ZERO
+                field[:, :, k_start - 1] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for k in range(k_start, nz):
+                    k_src = 2 * k_start - k - 2
+                    if k_src >= 0:
+                        field[:, :, k] = -field[:, :, k_src]
+        else:
+            if lower:
+                # Set boundary active cell to ZERO
+                field[:, :, nghost] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for k in range(nghost):
+                    k_src = 2 * nghost - k
+                    if k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
+            else:
+                # Set boundary active cell to ZERO
+                field[:, :, nz - nghost - 1] = 0.0
+                
+                # Set ghost cells to negative of mirrored active cells
+                for k in range(nz - nghost, nz):
+                    k_src = 2 * (nz - nghost) - k - 2
+                    if k_src >= 0:
+                        field[:, :, k] = -field[:, :, k_src]
+    else:
+        # CPU implementation
+        if has_ghost_cells:
+            if lower:
+                # Set boundary active cell to ZERO
+                field[:, :, nghz] = 0.0
+                
+                for k in range(nghz):
+                    k_src = 2 * nghz - k
+                    if k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
+            else:
+                k_start = nghz + grid_nz
+                # Set boundary active cell to ZERO
+                field[:, :, k_start - 1] = 0.0
+                
+                for k in range(k_start, nz):
+                    k_src = 2 * k_start - k - 2
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
+        else:
+            if lower:
+                field[:, :, nghost] = 0.0
+                
+                for k in range(nghost):
+                    k_src = 2 * nghost - k
+                    if k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
+            else:
+                field[:, :, nz - nghost - 1] = 0.0
+                
+                for k in range(nz - nghost, nz):
+                    k_src = 2 * (nz - nghost - 1) - k
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = -field[:, :, k_src]
 
 
 def apply_shearing_periodic(
@@ -510,6 +1719,66 @@ def apply_shearing_periodic(
             for k in range(nz):
                 for j in range(ny):
                     field[:, j, k] = np.roll(field[:, j, k], shift)
+
+
+def apply_symmetric_z(
+    field: np.ndarray,
+    grid: 'Grid',
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply symmetric boundary conditions in Z direction for centered fields.
+    FULLY VECTORIZED for GPU!
+
+    Pattern: |a|a| for centered fields (like Density)
+    This means ghost cells get the same value as the boundary active cell.
+    """
+    nx, ny, nz = field.shape
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    has_ghost_cells = nz > grid_nz
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        if has_ghost_cells:
+            if lower:
+                # Ghost cells get the same value as the first active cell (k=nghz)
+                source = field[:, :, nghz:nghz+1]  # [nx, ny, 1]
+                field[:, :, :nghz] = source.expand(nx, ny, nghz)
+            else:
+                k_start = nghz + grid_nz
+                # Ghost cells get the same value as the last active cell (k=k_start-1)
+                source = field[:, :, k_start-1:k_start]  # [nx, ny, 1]
+                field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
+        else:
+            if lower:
+                source = field[:, :, nghost:nghost+1]
+                field[:, :, :nghost] = source.expand(nx, ny, nghost)
+            else:
+                source = field[:, :, nz - nghost - 1:nz - nghost]
+                field[:, :, nz - nghost:nz] = source.expand(nx, ny, nghost)
+    else:
+        # CPU implementation
+        if has_ghost_cells:
+            if lower:
+                source = field[:, :, nghz]
+                for k in range(nghz):
+                    field[:, :, k] = source
+            else:
+                k_start = nghz + grid_nz
+                source = field[:, :, k_start - 1]
+                for k in range(k_start, nz):
+                    field[:, :, k] = source
+        else:
+            if lower:
+                source = field[:, :, nghost]
+                for k in range(nghost):
+                    field[:, :, k] = source
+            else:
+                source = field[:, :, nz - nghost - 1]
+                for k in range(nz - nghost, nz):
+                    field[:, :, k] = source
 
 
 def apply_open_boundary_gpu(field, nghost, nx, ny, nz, inner):
@@ -612,51 +1881,57 @@ def apply_damping_zone(
 ):
     """
     Apply damping zone (Stockholm boundary).
-
-    Translated from stockholm.c.
+    FULLY VECTORIZED for GPU!
 
     Damping zones gradually drive the solution toward a target state.
-
-    Args:
-        field: 3D field array to damp
-        target: Target field values
-        grid: Grid object
-        damping_rate: Damping timescale
-        dt: Time step
-        inner: True for inner boundary, False for outer
-        width: Width of damping zone as fraction of domain
     """
     nx, ny, nz = field.shape
 
     # Compute damping zone extent
+    y_min_val = grid.ymin[0] if hasattr(grid, 'ymin') else 0.0
+    y_max_val = grid.ymax[-1] if hasattr(grid, 'ymax') else 1.0
+    domain_size = y_max_val - y_min_val
+
     if inner:
-        y_min = grid.ymin[0]
-        y_max = y_min + width * (grid.ymax[-1] - grid.ymin[0])
+        y_damp_max = y_min_val + width * domain_size
+        y_damp_min = y_min_val
     else:
-        y_max = grid.ymax[-1]
-        y_min = y_max - width * (grid.ymax[-1] - grid.ymin[0])
+        y_damp_max = y_max_val
+        y_damp_min = y_max_val - width * domain_size
 
-    # Apply damping
-    for j in range(ny):
-        y = grid.ymed[j]
-
-        if inner and y < y_max:
-            # Compute damping coefficient
-            frac = (y_max - y) / (y_max - y_min)
-            kappa = damping_rate * frac * frac
-
-            # Apply damping
-            for i in range(nx):
-                for k in range(nz):
-                    field[i, j, k] += dt * kappa * (target[i, j, k] - field[i, j, k])
-
-        elif not inner and y > y_min:
-            frac = (y - y_min) / (y_max - y_min)
-            kappa = damping_rate * frac * frac
-
-            for i in range(nx):
-                for k in range(nz):
-                    field[i, j, k] += dt * kappa * (target[i, j, k] - field[i, j, k])
+    # Get y coordinates
+    ymed = grid.ymed
+    
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        device = field.device
+        y_t = torch.tensor(ymed, device=device, dtype=field.dtype)
+        
+        # Create damping coefficient array [ny]
+        y_in_damp = (y_t >= y_damp_min) & (y_t <= y_damp_max)
+        
+        if inner:
+            frac = torch.where(y_in_damp, (y_damp_max - y_t) / (y_damp_max - y_damp_min + 1e-30), torch.zeros_like(y_t))
+        else:
+            frac = torch.where(y_in_damp, (y_t - y_damp_min) / (y_damp_max - y_damp_min + 1e-30), torch.zeros_like(y_t))
+        
+        kappa = damping_rate * frac * frac
+        
+        # Apply damping: field += dt * kappa * (target - field)
+        # kappa is [ny], broadcast to [nx, ny, nz]
+        field += dt * kappa.view(1, ny, 1) * (target - field)
+    else:
+        # CPU implementation
+        for j in range(ny):
+            y = ymed[j]
+            if inner and y_min_val <= y <= y_damp_max:
+                frac = (y_damp_max - y) / (y_damp_max - y_damp_min)
+                kappa = damping_rate * frac * frac
+                field[:, j, :] += dt * kappa * (target[:, j, :] - field[:, j, :])
+            elif not inner and y_damp_min <= y <= y_max_val:
+                frac = (y - y_damp_min) / (y_damp_max - y_damp_min)
+                kappa = damping_rate * frac * frac
+                field[:, j, :] += dt * kappa * (target[:, j, :] - field[:, j, :])
 
 
 def apply_closed_boundary(
@@ -667,17 +1942,9 @@ def apply_closed_boundary(
 ):
     """
     Apply closed (no-through-flow) boundary conditions.
+    FULLY VECTORIZED for GPU!
 
-    Translated from closed_bc.c - CloseBoundaries.
-
-    Closed boundaries enforce zero normal velocity at the boundary,
-    preventing flow through the boundary.
-
-    Args:
-        vy: Y velocity field (modified in place)
-        vz: Z velocity field (modified in place)
-        grid: Grid object
-        params: Simulation parameters
+    Closed boundaries enforce zero normal velocity at the boundary.
     """
     nx, ny, nz = vy.shape
     nghy = grid.nghy if hasattr(grid, 'nghy') else 3
@@ -689,33 +1956,33 @@ def apply_closed_boundary(
     zmin_closed = params.get('ZMINCLOSED', False)
     zmax_closed = params.get('ZMAXCLOSED', False)
 
-    # Apply closed boundary at YMIN
-    if ymin_closed:
-        j = nghy  # First active Y cell
-        for i in range(nx):
-            for k in range(nz):
-                vy[i, j, k] = 0.0
+    if HAS_TORCH and isinstance(vy, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        # YMIN closed
+        if ymin_closed:
+            vy[:, nghy, :] = 0.0
 
-    # Apply closed boundary at YMAX
-    if ymax_closed:
-        j = ny - nghy - 1  # Last active Y cell
-        for i in range(nx):
-            for k in range(nz):
-                vy[i, j, k] = 0.0
+        # YMAX closed
+        if ymax_closed:
+            vy[:, ny - nghy - 1, :] = 0.0
 
-    # Apply closed boundary at ZMIN
-    if zmin_closed:
-        k = nghz  # First active Z cell
-        for i in range(nx):
-            for j in range(ny):
-                vz[i, j, k] = 0.0
+        # ZMIN closed
+        if zmin_closed:
+            vz[:, :, nghz] = 0.0
 
-    # Apply closed boundary at ZMAX
-    if zmax_closed:
-        k = nz - nghz - 1  # Last active Z cell
-        for i in range(nx):
-            for j in range(ny):
-                vz[i, j, k] = 0.0
+        # ZMAX closed
+        if zmax_closed:
+            vz[:, :, nz - nghz - 1] = 0.0
+    else:
+        # CPU implementation - vectorized with slicing
+        if ymin_closed:
+            vy[:, nghy, :] = 0.0
+        if ymax_closed:
+            vy[:, ny - nghy - 1, :] = 0.0
+        if zmin_closed:
+            vz[:, :, nghz] = 0.0
+        if zmax_closed:
+            vz[:, :, nz - nghz - 1] = 0.0
 
 
 def apply_dust_hole_boundary(
@@ -726,15 +1993,9 @@ def apply_dust_hole_boundary(
 ):
     """
     Apply dust hole boundary conditions.
+    FULLY VECTORIZED for GPU!
 
-    This creates a depleted region in the inner disk for dust,
-    mimicking the effect of a planet clearing a gap.
-
-    Args:
-        density: Dust density field (modified in place)
-        grid: Grid object
-        params: Simulation parameters
-        hole_radius: Radius of the dust hole
+    Creates a depleted region in the inner disk for dust.
     """
     if hole_radius <= 0:
         return
@@ -742,14 +2003,25 @@ def apply_dust_hole_boundary(
     nx, ny, nz = density.shape
     ymed = grid.ymed
 
-    for i in range(nx):
-        for j in range(ny):
-            r = ymed[j]
-            if r < hole_radius:
-                # Deplete dust inside the hole
-                depletion_factor = (r / hole_radius) ** 2  # Smooth transition
-                for k in range(nz):
-                    density[i, j, k] *= depletion_factor
+    if HAS_TORCH and isinstance(density, torch.Tensor):
+        # FULLY VECTORIZED GPU implementation
+        device = density.device
+        y_t = torch.tensor(ymed, device=device, dtype=density.dtype)
+        
+        # Compute depletion factor for each radius [ny]
+        depletion = torch.where(
+            y_t < hole_radius,
+            (y_t / hole_radius) ** 2,
+            torch.ones_like(y_t)
+        )
+        
+        # Apply depletion: multiply density by depletion factor
+        density *= depletion.view(1, ny, 1)
+    else:
+        # CPU implementation - vectorized with numpy
+        y_np = np.array(ymed)
+        depletion = np.where(y_np < hole_radius, (y_np / hole_radius) ** 2, 1.0)
+        density *= depletion.reshape(1, ny, 1)
 
 
 class ClosedBoundaryHandler:

@@ -1,0 +1,27 @@
+# Boundaries configuration file for p3diso (Python FARGO3D)
+# Aligned with FARGO3D setups/p3diso/p3diso.bound
+# This fixes the density drop at inner boundary midplane
+
+Density:
+    Ymin: KEPLERIAN3DSPHDENSRAD
+    Ymax: KEPLERIAN3DSPHDENSRAD
+    Zmin: KEPLERIAN3DSPHDENSCOL
+    Zmax: SYMMETRIC
+
+Vx:
+    Ymin: KEPLERIAN3DSPHVAZIMRAD
+    Ymax: KEPLERIAN3DSPHVAZIMRAD
+    Zmin: KEPLERIAN3DSPHVAZIMCOL
+    Zmax: SYMMETRIC
+
+Vy:
+    Ymin: ANTISYMMETRIC
+    Ymax: ANTISYMMETRIC
+    Zmin: SYMMETRIC
+    Zmax: SYMMETRIC
+
+Vz:
+    Ymin: SYMMETRIC
+    Ymax: SYMMETRIC
+    Zmin: ANTISYMMETRIC
+    Zmax: ANTISYMMETRIC

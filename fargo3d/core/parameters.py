@@ -112,7 +112,7 @@ class Parameters:
         "NGHZ": ParamDefinition("NGHZ", INT, 3, False, "Number of ghost cells in Z"),
         
         # CFL parameters
-        "CFL": ParamDefinition("CFL", REAL, 0.5, False, "CFL safety factor"),
+        "CFL": ParamDefinition("CFL", REAL, 0.44, False, "CFL safety factor (FARGO3D default)"),
         "CFLVARIATION": ParamDefinition("CFLVARIATION", REAL, 0.1, False, "CFL variation limit"),
         
         # Miscellaneous
@@ -229,19 +229,28 @@ class Parameters:
         
         Try to infer type from value.
         """
-        # Try to infer type
-        try:
-            value = int(float(value_str))
-            param_type = INT
-        except ValueError:
+        # First, check for boolean values (case-insensitive)
+        if value_str.lower() in ('yes', 'no', 'true', 'false', 'y', 'n'):
+            param_type = BOOL
+            value = value_str.lower() in ('yes', 'true', 'y')
+        # Then check if it looks like a float (contains decimal point or scientific notation)
+        elif '.' in value_str or 'e' in value_str.lower():
             try:
                 value = float(value_str)
                 param_type = REAL
             except ValueError:
-                if value_str.lower() in ('yes', 'no', 'true', 'false'):
-                    param_type = BOOL
-                    value = value_str.lower() in ('yes', 'true')
-                else:
+                param_type = STRING
+                value = value_str
+        else:
+            # Try integer first
+            try:
+                value = int(value_str)
+                param_type = INT
+            except ValueError:
+                try:
+                    value = float(value_str)
+                    param_type = REAL
+                except ValueError:
                     param_type = STRING
                     value = value_str
         

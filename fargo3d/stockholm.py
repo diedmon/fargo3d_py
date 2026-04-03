@@ -45,7 +45,7 @@ class StockholmDamping:
     Attributes:
         grid: Grid object
         params: Simulation parameters
-        density0: Reference density (2D array, azimuthally averaged)
+        density0: Reference density (2D Y-Z slice copied from the initial state)
         vx0: Reference X velocity
         vy0: Reference Y velocity
         vz0: Reference Z velocity
@@ -58,36 +58,45 @@ class StockholmDamping:
 
         Args:
             grid: Grid object
-            params: Simulation parameters
+            params: Simulation parameters (dict or Parameters object)
         """
         self.grid = grid
         self.params = params
 
-        # Get damping parameters
-        self.damping_zone = params.get('DAMPINGZONE', 0.1)  # Fraction of domain
-        self.tau_damp = params.get('TAUDAMP', 1.0)  # Damping timescale
-        self.killing_bc_colatitude = params.get('KILLINGBCCOLATITUDE', 0.1)
+        # Helper to extract value from params (handles both dict and Parameters object)
+        def get_param(name, default):
+            val = params.get(name, default)
+            # Handle ParamDefinition objects
+            if hasattr(val, 'value'):
+                return val.value
+            return val
+
+        # Default values must match FARGO3D std/stdpar.par.
+        self.damping_zone = get_param('DAMPINGZONE', 1.15)
+        self.tau_damp = get_param('TAUDAMP', 0.3)
+        self.killing_bc_colatitude = get_param('KILLINGBCCOLATITUDE', -0.2)
 
         # Frame rotation
-        self.omega_frame = params.get('OMEGAFRAME', 0.0)
-        self.omega_frame0 = params.get('OMEGAFRAME0', 0.0)
+        self.omega_frame = get_param('OMEGAFRAME', 0.0)
+        self.omega_frame0 = get_param('OMEGAFRAME0', 0.0)
 
         # Physical constants
-        self.g = params.get('G', 1.0)
-        self.mstar = params.get('MSTAR', 1.0)
-        self.r0 = params.get('R0', 1.0)
+        self.g = get_param('G', 1.0)
+        self.mstar = get_param('MSTAR', 1.0)
+        self.r0 = get_param('R0', 1.0)
 
         # Grid bounds
-        self.ymin = params.get('YMIN', grid.ymin if hasattr(grid, 'ymin') else grid.ymed[0])
-        self.ymax = params.get('YMAX', grid.ymax if hasattr(grid, 'ymax') else grid.ymed[-1])
-        self.zmin = params.get('ZMIN', grid.zmin if hasattr(grid, 'zmin') else grid.zmed[0])
-        self.zmax = params.get('ZMAX', grid.zmax if hasattr(grid, 'zmax') else grid.zmed[-1])
+        self.ymin = get_param('YMIN', grid.ymin if hasattr(grid, 'ymin') else grid.ymed[0])
+        self.ymax = get_param('YMAX', grid.ymax if hasattr(grid, 'ymax') else grid.ymed[-1])
+        self.zmin = get_param('ZMIN', grid.zmin if hasattr(grid, 'zmin') else grid.zmed[0])
+        self.zmax = get_param('ZMAX', grid.zmax if hasattr(grid, 'zmax') else grid.zmed[-1])
 
         # Periodic in Z?
-        self.periodic_z = params.get('PERIODICZ', False)
+        self.periodic_z = get_param('PERIODICZ', False)
 
-        # Initialize reference states (2D arrays in Y-Z plane)
-        ny, nz = grid.ny, grid.nz
+        # FARGO3D stores the full Y-Z plane, including ghost cells.
+        ny = grid.ny + 2 * grid.nghy
+        nz = grid.nz + 2 * grid.nghz
 
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
@@ -107,63 +116,89 @@ class StockholmDamping:
         self._compute_damping_zones()
 
     def _compute_damping_zones(self):
-        """Compute the boundaries of damping zones."""
+        """Compute damping-zone limits exactly as in FARGO3D's stockholm.c."""
         y_min = self.ymin
         y_max = self.ymax
         z_min = self.zmin
         z_max = self.zmax
 
-        # Radial damping zones (similar to Benitez-Llambay et al. 2016, Eq. 7)
-        self.Y_inf = y_min * self.damping_zone ** (2.0 / 3.0)
-        self.Y_sup = y_max * self.damping_zone ** (-2.0 / 3.0)
+        self.Y_inf = y_min * (self.damping_zone ** (2.0 / 3.0))
+        self.Y_sup = y_max * (self.damping_zone ** (-2.0 / 3.0))
 
         # Vertical damping zones
         coord_sys = self.grid.coordsys.name
 
         if coord_sys == "CARTESIAN":
+            # FARGO3D: Push Z_inf & Z_sup out of the mesh
             self.Z_inf = z_min - (z_max - z_min)
             self.Z_sup = z_max + (z_max - z_min)
         elif coord_sys == "CYLINDRICAL":
+            # FARGO3D: 10% of vertical extent for damping
             self.Z_inf = z_min + (z_max - z_min) * 0.1
             self.Z_sup = z_max - (z_max - z_min) * 0.1
             if self.periodic_z:
+                # Push Z_inf & Z_sup out of mesh if periodic in Z
                 self.Z_inf = z_min - self.r0
                 self.Z_sup = z_max + self.r0
         elif coord_sys == "SPHERICAL":
-            # Colatitude damping for spherical coordinates
+            # FARGO3D: Colatitude damping for spherical coordinates
+            # Z is colatitude (theta), damping near the poles
+            # Note: kbcol is used as (1.0 - kbcol), so kbcol=0.1 means damping in 90% of domain
             import math
             self.Z_inf = math.pi / 2.0 - (math.pi / 2.0 - z_min) * (1.0 - self.killing_bc_colatitude)
             self.Z_sup = math.pi / 2.0 + (math.pi / 2.0 - z_min) * (1.0 - self.killing_bc_colatitude)
 
     def initialize(self, fluid: 'Fluid'):
         """
-        Initialize reference state from fluid initial conditions.
-
-        Translated from init_stockholm.c.
-
-        This stores the azimuthally averaged initial state as the
-        reference state toward which the solution is damped.
+        Initialize the Y-Z reference slice exactly as in init_stockholm.c.
 
         Args:
             fluid: Fluid object
         """
-        ny, nz = self.grid.ny, self.grid.nz
+        self._match_reference_backend(fluid)
 
-        # Compute azimuthal average
+        # FARGO3D copies a single Y-Z plane after primitive ghost filling.
+        # With no X ghosts this is i=0; with X ghosts enabled the first plane is
+        # still the reference plane used by the C code.
+        yz_slice = (0, slice(None), slice(None))
+
         if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
-            self.density0 = torch.mean(fluid.density.data, dim=0)
-            self.vx0 = torch.mean(fluid.vx.data, dim=0)
-            self.vy0 = torch.mean(fluid.vy.data, dim=0)
-            self.vz0 = torch.mean(fluid.vz.data, dim=0)
+            self.density0.copy_(fluid.density.data[yz_slice])
+            self.vx0.copy_(fluid.vx.data[yz_slice])
+            self.vy0.copy_(fluid.vy.data[yz_slice])
+            self.vz0.copy_(fluid.vz.data[yz_slice])
             if self.energy0 is not None and fluid.energy is not None:
-                self.energy0 = torch.mean(fluid.energy.data, dim=0)
+                self.energy0.copy_(fluid.energy.data[yz_slice])
         else:
-            self.density0 = np.mean(fluid.density.data, axis=0)
-            self.vx0 = np.mean(fluid.vx.data, axis=0)
-            self.vy0 = np.mean(fluid.vy.data, axis=0)
-            self.vz0 = np.mean(fluid.vz.data, axis=0)
+            self.density0[...] = fluid.density.data[yz_slice]
+            self.vx0[...] = fluid.vx.data[yz_slice]
+            self.vy0[...] = fluid.vy.data[yz_slice]
+            self.vz0[...] = fluid.vz.data[yz_slice]
             if self.energy0 is not None and fluid.energy is not None:
-                self.energy0 = np.mean(fluid.energy.data, axis=0)
+                self.energy0[...] = fluid.energy.data[yz_slice]
+
+    def _match_reference_backend(self, fluid: 'Fluid'):
+        """Keep the reference-state arrays on the same backend as the fluid."""
+        if not HAS_TORCH:
+            return
+
+        is_torch = isinstance(fluid.density.data, torch.Tensor)
+        if is_torch and not isinstance(self.density0, torch.Tensor):
+            device = fluid.density.data.device
+            dtype = fluid.density.data.dtype
+            self.density0 = torch.as_tensor(self.density0, device=device, dtype=dtype)
+            self.vx0 = torch.as_tensor(self.vx0, device=device, dtype=dtype)
+            self.vy0 = torch.as_tensor(self.vy0, device=device, dtype=dtype)
+            self.vz0 = torch.as_tensor(self.vz0, device=device, dtype=dtype)
+            if self.energy0 is not None:
+                self.energy0 = torch.as_tensor(self.energy0, device=device, dtype=dtype)
+        elif (not is_torch) and isinstance(self.density0, torch.Tensor):
+            self.density0 = self.density0.detach().cpu().numpy()
+            self.vx0 = self.vx0.detach().cpu().numpy()
+            self.vy0 = self.vy0.detach().cpu().numpy()
+            self.vz0 = self.vz0.detach().cpu().numpy()
+            if self.energy0 is not None:
+                self.energy0 = self.energy0.detach().cpu().numpy()
 
     def apply(self, fluid: 'Fluid', dt: float):
         """
@@ -186,79 +221,55 @@ class StockholmDamping:
         vx = fluid.vx.data
         vy = fluid.vy.data
         vz = fluid.vz.data
-        energy = fluid.energy.data if fluid.energy is not None else None
-
+        # Field shape (includes ghosts on both sides)
         nx, ny, nz = rho.shape
 
         ymed = self.grid.ymed
         zmed = self.grid.zmed
-        zmin = self.grid.zmin if hasattr(self.grid, 'zmin') else zmed
+        zmin = self.grid.zmin[:-1]
 
         for i in range(nx):
             for j in range(ny):
                 r = ymed[j]
-
-                # Compute ramp function for radial damping
                 rampy = 0.0
-                if r > self.Y_sup:
+                if self.Y_sup < self.ymax and r > self.Y_sup:
                     rampy = ((r - self.Y_sup) / (self.ymax - self.Y_sup)) ** 2
-                elif r < self.Y_inf:
+                if self.Y_inf > self.ymin and r < self.Y_inf:
                     rampy = ((self.Y_inf - r) / (self.Y_inf - self.ymin)) ** 2
 
-                for k in range(nz):
-                    # Compute ramp function for vertical damping
-                    rampz = 0.0
-                    z = zmed[k]
+                tau = self.tau_damp * np.sqrt(r ** 3 / (self.g * self.mstar))
 
+                for k in range(nz):
+                    z = zmed[k]
+                    rampz = 0.0
+                    rampzz = 0.0
                     if not self.periodic_z:
-                        if z > self.Z_sup:
+                        if self.Z_sup < self.zmax and z > self.Z_sup:
                             rampz = ((z - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2
-                        elif z < self.Z_inf:
+                        if self.Z_inf > self.zmin and z < self.Z_inf:
                             rampz = ((self.Z_inf - z) / (self.Z_inf - self.zmin)) ** 2
 
-                    # Total ramp
+                        z_lower = zmin[k]
+                        if self.Z_sup < self.zmax and z_lower > self.Z_sup:
+                            rampzz = ((z_lower - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2
+                        if self.Z_inf > self.zmin and z_lower < self.Z_inf:
+                            rampzz = ((self.Z_inf - z_lower) / (self.Z_inf - self.zmin)) ** 2
+
                     ramp = rampy + rampz
+                    rampi = rampy + rampzz
 
                     if ramp > 0:
-                        # Damping timescale
-                        tau = self.tau_damp * np.sqrt(r ** 3 / (self.g * self.mstar))
                         taud = tau / ramp
-
-                        # Damping formula: Q_new = (Q * taud + Q0 * dt) / (taud + dt)
-                        idx = j, k  # 2D index for reference state
-
-                        rho[i, j, k] = (rho[i, j, k] * taud + self.density0[idx] * dt) / (taud + dt)
-
-                        # Correct target velocity for frame rotation
-                        vx0_target = self.vx0[idx]
+                        rho[i, j, k] = (rho[i, j, k] * taud + self.density0[j, k] * dt) / (taud + dt)
                         radius = r
                         if self.grid.coordsys.name == "SPHERICAL":
                             radius *= np.sin(z)
-                        vx0_target -= (self.omega_frame - self.omega_frame0) * radius
-
+                        vx0_target = self.vx0[j, k] - (self.omega_frame - self.omega_frame0) * radius
                         vx[i, j, k] = (vx[i, j, k] * taud + vx0_target * dt) / (taud + dt)
-                        vy[i, j, k] = (vy[i, j, k] * taud + self.vy0[idx] * dt) / (taud + dt)
-
-                        if energy is not None and self.energy0 is not None:
-                            energy[i, j, k] = (energy[i, j, k] * taud + self.energy0[idx] * dt) / (taud + dt)
-
-                # Vertical damping for vz (using zmin for interface)
-                for k in range(nz):
-                    rampzz = 0.0
-                    if not self.periodic_z:
-                        zm = zmin[k] if hasattr(self.grid, 'zmin') else zmed[k]
-                        if zm > self.Z_sup:
-                            rampzz = ((zm - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2
-                        elif zm < self.Z_inf:
-                            rampzz = ((self.Z_inf - zm) / (self.Z_inf - self.zmin)) ** 2
-
-                    rampi = rampy + rampzz
+                        vy[i, j, k] = (vy[i, j, k] * taud + self.vy0[j, k] * dt) / (taud + dt)
 
                     if rampi > 0:
-                        r = ymed[j]
-                        tau = self.tau_damp * np.sqrt(r ** 3 / (self.g * self.mstar))
                         taud = tau / rampi
-
                         vz[i, j, k] = (vz[i, j, k] * taud + self.vz0[j, k] * dt) / (taud + dt)
 
     def _apply_torch(self, fluid: 'Fluid', dt: float):
@@ -267,65 +278,63 @@ class StockholmDamping:
         vx = fluid.vx.data
         vy = fluid.vy.data
         vz = fluid.vz.data
-        energy = fluid.energy.data if fluid.energy is not None else None
-
         device = rho.device
         dtype = rho.dtype
 
+        # Field shape (includes ghosts on both sides)
         nx, ny, nz = rho.shape
+        ymed = torch.as_tensor(self.grid.ymed, device=device, dtype=dtype).view(1, ny, 1)
+        zmed = torch.as_tensor(self.grid.zmed, device=device, dtype=dtype).view(1, 1, nz)
+        zmin = torch.as_tensor(self.grid.zmin[:-1], device=device, dtype=dtype).view(1, 1, nz)
 
-        # Create coordinate tensors
-        ymed = torch.tensor(self.grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(self.grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-
-        # Compute radial ramp
         rampy = torch.zeros((1, ny, 1), device=device, dtype=dtype)
+        if self.Y_sup < self.ymax:
+            rampy = torch.where(
+                ymed > self.Y_sup,
+                ((ymed - self.Y_sup) / (self.ymax - self.Y_sup)) ** 2,
+                rampy,
+            )
+        if self.Y_inf > self.ymin:
+            rampy = torch.where(
+                ymed < self.Y_inf,
+                ((self.Y_inf - ymed) / (self.Y_inf - self.ymin)) ** 2,
+                rampy,
+            )
 
-        # Outer boundary
-        mask_outer = ymed > self.Y_sup
-        rampy = torch.where(
-            mask_outer,
-            ((ymed - self.Y_sup) / (self.ymax - self.Y_sup)) ** 2,
-            rampy
-        )
-
-        # Inner boundary
-        mask_inner = ymed < self.Y_inf
-        rampy = torch.where(
-            mask_inner,
-            ((self.Y_inf - ymed) / (self.Y_inf - self.ymin)) ** 2,
-            rampy
-        )
-
-        # Compute vertical ramp
         rampz = torch.zeros((1, 1, nz), device=device, dtype=dtype)
-
+        rampzz = torch.zeros((1, 1, nz), device=device, dtype=dtype)
         if not self.periodic_z:
-            mask_z_upper = zmed > self.Z_sup
-            rampz = torch.where(
-                mask_z_upper,
-                ((zmed - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2,
-                rampz
-            )
+            if self.Z_sup < self.zmax:
+                rampz = torch.where(
+                    zmed > self.Z_sup,
+                    ((zmed - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2,
+                    rampz,
+                )
+                rampzz = torch.where(
+                    zmin > self.Z_sup,
+                    ((zmin - self.Z_sup) / (self.zmax - self.Z_sup)) ** 2,
+                    rampzz,
+                )
+            if self.Z_inf > self.zmin:
+                rampz = torch.where(
+                    zmed < self.Z_inf,
+                    ((self.Z_inf - zmed) / (self.Z_inf - self.zmin)) ** 2,
+                    rampz,
+                )
+                rampzz = torch.where(
+                    zmin < self.Z_inf,
+                    ((self.Z_inf - zmin) / (self.Z_inf - self.zmin)) ** 2,
+                    rampzz,
+                )
 
-            mask_z_lower = zmed < self.Z_inf
-            rampz = torch.where(
-                mask_z_lower,
-                ((self.Z_inf - zmed) / (self.Z_inf - self.zmin)) ** 2,
-                rampz
-            )
-
-        # Total ramp
         ramp = rampy + rampz
-
-        # Damping timescale
+        rampi = rampy + rampzz
         tau = self.tau_damp * torch.sqrt(ymed ** 3 / (self.g * self.mstar))
-
-        # Apply damping where ramp > 0
         mask = ramp > 0
-        taud = torch.where(mask, tau / ramp, torch.ones_like(tau) * 1e30)
+        maski = rampi > 0
+        taud = torch.where(mask, tau / ramp, torch.ones_like(tau))
+        taudi = torch.where(maski, tau / rampi, torch.ones_like(tau))
 
-        # Damping formula
         rho0_3d = self.density0.view(1, ny, nz).expand(nx, -1, -1)
         vx0_3d = self.vx0.view(1, ny, nz).expand(nx, -1, -1)
         vy0_3d = self.vy0.view(1, ny, nz).expand(nx, -1, -1)
@@ -341,10 +350,7 @@ class StockholmDamping:
         rho.copy_(torch.where(mask, (rho * taud + rho0_3d * dt) / (taud + dt), rho))
         vx.copy_(torch.where(mask, (vx * taud + vx0_corrected * dt) / (taud + dt), vx))
         vy.copy_(torch.where(mask, (vy * taud + vy0_3d * dt) / (taud + dt), vy))
-
-        if energy is not None and self.energy0 is not None:
-            e0_3d = self.energy0.view(1, ny, nz).expand(nx, -1, -1)
-            energy.copy_(torch.where(mask, (energy * taud + e0_3d * dt) / (taud + dt), energy))
+        vz.copy_(torch.where(maski, (vz * taudi + vz0_3d * dt) / (taudi + dt), vz))
 
     def save_reference_state(self, output_dir: str):
         """

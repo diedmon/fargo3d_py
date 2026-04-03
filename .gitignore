@@ -2,3 +2,4 @@
 *.vtk
 *.h5
 *.npy
+*.log

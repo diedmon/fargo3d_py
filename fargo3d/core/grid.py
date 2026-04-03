@@ -185,22 +185,25 @@ class Grid:
                 self.zmin = np.logspace(np.log10(abs(z0) + 1e-10), np.log10(abs(z1)), self.nz + 1)
         
         # Include ghost cells
-        # Note: Ghost cells are only on the LEFT side for boundary conditions
-        # The field arrays don't include ghost cells - they're handled separately
+        # Ghost cells are on BOTH sides (left and right) for each dimension
+        # Field arrays have shape (nx + 2*nghx, ny + 2*nghy, nz + 2*nghz)
         if self.nghx > 0:
             dx = self.xmin[1] - self.xmin[0]
             ghost_left = self.xmin[0] - dx * np.arange(self.nghx, 0, -1)
-            self.xmin = np.concatenate([ghost_left, self.xmin])
+            ghost_right = self.xmin[-1] + dx * np.arange(1, self.nghx + 1)
+            self.xmin = np.concatenate([ghost_left, self.xmin, ghost_right])
         
         if self.nghy > 0:
             dy = self.ymin[1] - self.ymin[0]
             ghost_left = self.ymin[0] - dy * np.arange(self.nghy, 0, -1)
-            self.ymin = np.concatenate([ghost_left, self.ymin])
+            ghost_right = self.ymin[-1] + dy * np.arange(1, self.nghy + 1)
+            self.ymin = np.concatenate([ghost_left, self.ymin, ghost_right])
         
         if self.nghz > 0:
             dz = self.zmin[1] - self.zmin[0]
             ghost_left = self.zmin[0] - dz * np.arange(self.nghz, 0, -1)
-            self.zmin = np.concatenate([ghost_left, self.zmin])
+            ghost_right = self.zmin[-1] + dz * np.arange(1, self.nghz + 1)
+            self.zmin = np.concatenate([ghost_left, self.zmin, ghost_right])
     
     def _init_centers(self):
         """Initialize cell center arrays."""
