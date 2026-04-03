@@ -51,20 +51,30 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
         cell_volume = geom['cell_volume']
         
         # Transport each field using cached geometry
-        from .transport import _vanleer_z_a, _vanleer_z_b, _update_z_exact
+        from .transport import (
+            _vanleer_z_a,
+            _vanleer_z_b,
+            _update_density_z_fargo3d_exact,
+            _update_z_exact,
+        )
         
-        # Transport density
-        slope = _vanleer_z_a(rho, zone_size_z)
-        qs = _vanleer_z_b(rho, slope, vz, zone_size_z, dt)
-        _update_z_exact(rho, qs, vz, surf_z, cell_volume, dt)
-        rho.clamp_(min=1e-11)
+        rho_old = rho.clone()
+
+        # Compute interface density from the pre-transport density, then use it
+        # for every non-density flux before updating density itself.
+        slope = _vanleer_z_a(rho_old, zone_size_z)
+        dens_star = _vanleer_z_b(rho_old, slope, vz, zone_size_z, dt)
         
         # Transport ALL momentum fields
         for field in [fluid.mmx.data, fluid.mpx.data, fluid.mmy.data, fluid.mpy.data, 
                       fluid.mmz.data, fluid.mpz.data]:
-            slope = _vanleer_z_a(field, zone_size_z)
-            qs = _vanleer_z_b(field, slope, vz, zone_size_z, dt)
-            _update_z_exact(field, qs, vz, surf_z, cell_volume, dt)
+            div_rho = field / (rho_old + 1e-30)
+            slope = _vanleer_z_a(div_rho, zone_size_z)
+            qs = _vanleer_z_b(div_rho, slope, vz, zone_size_z, dt)
+            _update_z_exact(field, qs, dens_star, vz, surf_z, cell_volume, dt)
+
+        _update_density_z_fargo3d_exact(rho, dens_star, vz, surf_z, cell_volume, dt)
+        rho.clamp_(min=1e-11)
         
     else:
         # CPU: use simple upwind
@@ -82,8 +92,11 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
 def _transport_field_z_gpu(field, vz, grid, dt):
     """Transport a single field in Z direction using Van Leer."""
     from .transport import (
-        _vanleer_z_a, _vanleer_z_b, _update_z_exact,
-        _compute_zone_sizes_full, _compute_volumes_and_surfaces_full
+        _vanleer_z_a,
+        _vanleer_z_b,
+        _update_density_z_fargo3d_exact,
+        _compute_zone_sizes_full,
+        _compute_volumes_and_surfaces_full,
     )
     
     nx, ny, nz = field.shape
@@ -97,7 +110,7 @@ def _transport_field_z_gpu(field, vz, grid, dt):
     # Van Leer transport
     slope = _vanleer_z_a(field, zone_size_z)
     qs = _vanleer_z_b(field, slope, vz, zone_size_z, dt)
-    _update_z_exact(field, qs, vz, surf_z, cell_volume, dt)
+    _update_density_z_fargo3d_exact(field, qs, vz, surf_z, cell_volume, dt)
 
 
 def _transport_field_z_cpu(field, vz, grid, dt):
@@ -165,20 +178,30 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
         cell_volume = geom['cell_volume']
         
         # Transport each field using cached geometry
-        from .transport import _vanleer_y_a, _vanleer_y_b, _update_y_exact
+        from .transport import (
+            _vanleer_y_a,
+            _vanleer_y_b,
+            _update_density_y_fargo3d_exact,
+            _update_y_exact,
+        )
         
-        # Transport density
-        slope = _vanleer_y_a(rho, zone_size_y)
-        qs = _vanleer_y_b(rho, slope, vy, zone_size_y, dt)
-        _update_y_exact(rho, qs, vy, surf_y, cell_volume, dt)
-        rho.clamp_(min=1e-11)
+        rho_old = rho.clone()
+
+        # Compute interface density from the pre-transport density, then use it
+        # for every non-density flux before updating density itself.
+        slope = _vanleer_y_a(rho_old, zone_size_y)
+        dens_star = _vanleer_y_b(rho_old, slope, vy, zone_size_y, dt)
         
         # Transport ALL momentum fields
         for field in [fluid.mmx.data, fluid.mpx.data, fluid.mmy.data, fluid.mpy.data,
                       fluid.mmz.data, fluid.mpz.data]:
-            slope = _vanleer_y_a(field, zone_size_y)
-            qs = _vanleer_y_b(field, slope, vy, zone_size_y, dt)
-            _update_y_exact(field, qs, vy, surf_y, cell_volume, dt)
+            div_rho = field / (rho_old + 1e-30)
+            slope = _vanleer_y_a(div_rho, zone_size_y)
+            qs = _vanleer_y_b(div_rho, slope, vy, zone_size_y, dt)
+            _update_y_exact(field, qs, dens_star, vy, surf_y, cell_volume, dt)
+
+        _update_density_y_fargo3d_exact(rho, dens_star, vy, surf_y, cell_volume, dt)
+        rho.clamp_(min=1e-11)
         
     else:
         # CPU
@@ -196,8 +219,11 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
 def _transport_field_y_gpu(field, vy, grid, dt):
     """Transport a single field in Y direction using Van Leer."""
     from .transport import (
-        _vanleer_y_a, _vanleer_y_b, _update_y_exact,
-        _compute_zone_sizes_full, _compute_volumes_and_surfaces_full
+        _vanleer_y_a,
+        _vanleer_y_b,
+        _update_density_y_fargo3d_exact,
+        _compute_zone_sizes_full,
+        _compute_volumes_and_surfaces_full,
     )
     
     # Get zone sizes and volumes
@@ -207,7 +233,7 @@ def _transport_field_y_gpu(field, vy, grid, dt):
     # Van Leer transport
     slope = _vanleer_y_a(field, zone_size_y)
     qs = _vanleer_y_b(field, slope, vy, zone_size_y, dt)
-    _update_y_exact(field, qs, vy, surf_y, cell_volume, dt)
+    _update_density_y_fargo3d_exact(field, qs, vy, surf_y, cell_volume, dt)
 
 
 def _transport_field_y_cpu(field, vy, grid, dt):
@@ -249,7 +275,7 @@ def _transport_field_y_cpu(field, vy, grid, dt):
     field[:] = field_new
 
 
-def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None):
+def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, isothermal: bool = True):
     """
     Transport all X-advection quantities using the FARGO residual velocity.
     
@@ -282,7 +308,7 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None):
         _transport_field_x_quantity_vanleer_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_vanleer_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_vanleer_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
-        if fluid.energy is not None:
+        if fluid.energy is not None and not isothermal:
             _transport_field_x_quantity_vanleer_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
 
         _update_density_x_exact_gpu(rho, dens_star, vx_adv, grid, dt)
@@ -299,7 +325,7 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None):
         _transport_field_x_cpu(fluid.mpy.data, vx_adv, dx, dt)
         _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
         _transport_field_x_cpu(fluid.mpz.data, vx_adv, dx, dt)
-        if fluid.energy is not None:
+        if fluid.energy is not None and not isothermal:
             _transport_field_x_cpu(fluid.energy.data, vx_adv, dx, dt)
 
 
@@ -438,7 +464,7 @@ def _transport_field_x_quantity_ppa_gpu(field, rho_old, dens_star, vx, grid, dt)
     field += (vx * qs * dens_star - vx_ip1 * qs_ip1 * dens_star_ip1) * surf_x * dt / (cell_volume + 1e-30)
 
 
-def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None):
+def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, isothermal: bool = True):
     """Transport the fixed FARGO residual pass with FARGO3D's PPA X operator."""
     if vx_adv is None:
         vx_adv = fluid.vx_temp.data
@@ -455,13 +481,13 @@ def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=Non
         _transport_field_x_quantity_ppa_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_ppa_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_ppa_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
-        if fluid.energy is not None:
+        if fluid.energy is not None and not isothermal:
             _transport_field_x_quantity_ppa_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
 
         _update_density_x_exact_gpu(rho, dens_star, vx_adv, grid, dt)
         rho.clamp_(min=1e-11)
     else:
-        transport_x_momentum(fluid, grid, dt, vx_adv=vx_adv)
+        transport_x_momentum(fluid, grid, dt, vx_adv=vx_adv, isothermal=isothermal)
 
 
 def _transport_field_x_cpu(field, vx, dx, dt):
@@ -537,5 +563,5 @@ class Transport:
         # FARGO3D transport.c performs two X-advection passes in FARGO mode:
         # first with the variable residual velocity stored in Vx, then with the
         # fixed/fractional residual stored in Vx_temp using VanLeerX_PPA.
-        transport_x_momentum(fluid, self.grid, dt, vx_adv=fluid.vx.data)
-        transport_x_momentum_ppa(fluid, self.grid, dt, vx_adv=fluid.vx_temp.data)
+        transport_x_momentum(fluid, self.grid, dt, vx_adv=fluid.vx.data, isothermal=isothermal)
+        transport_x_momentum_ppa(fluid, self.grid, dt, vx_adv=fluid.vx_temp.data, isothermal=isothermal)

@@ -150,17 +150,12 @@ def compute_momenta_y(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         # GPU implementation
         # Mmy = vy[j] * rho[j]
         # Mpy = vy[j+1] * rho[j]
-        fluid.mmy.data = vy * rho
-        
-        # vy at j+1 (non-periodic, use boundary value at edge)
-        vy_yp = torch.zeros_like(vy)
-        vy_yp[:, :-1, :] = vy[:, 1:, :]
-        vy_yp[:, -1, :] = vy[:, -1, :]  # Mirror at outer boundary
-        fluid.mpy.data = vy_yp * rho
+        fluid.mmy.data[:, :-1, :] = vy[:, :-1, :] * rho[:, :-1, :]
+        fluid.mpy.data[:, :-1, :] = vy[:, 1:, :] * rho[:, :-1, :]
     else:
         # CPU implementation
-        for j in range(ny):
-            jp1 = min(j + 1, ny - 1)
+        for j in range(ny - 1):
+            jp1 = j + 1
             for i in range(nx):
                 for k in range(nz):
                     fluid.mmy.data[i, j, k] = vy[i, j, k] * rho[i, j, k]
@@ -204,35 +199,27 @@ def compute_momenta_z(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         if grid.coordsys.name == "SPHERICAL":
             # Z-momentum includes r factor
             ymed_3d = ymed.view(1, -1, 1).expand(nx, ny, nz)
-            fluid.mmz.data = vz * ymed_3d * rho
-            
-            vz_zp = torch.zeros_like(vz)
-            vz_zp[:, :, :-1] = vz[:, :, 1:]
-            vz_zp[:, :, -1] = vz[:, :, -1]
-            fluid.mpz.data = vz_zp * ymed_3d * rho
+            fluid.mmz.data[:, :, :-1] = vz[:, :, :-1] * ymed_3d[:, :, :-1] * rho[:, :, :-1]
+            fluid.mpz.data[:, :, :-1] = vz[:, :, 1:] * ymed_3d[:, :, :-1] * rho[:, :, :-1]
         else:
             # CARTESIAN and CYLINDRICAL: no r factor
-            fluid.mmz.data = vz * rho
-            
-            vz_zp = torch.zeros_like(vz)
-            vz_zp[:, :, :-1] = vz[:, :, 1:]
-            vz_zp[:, :, -1] = vz[:, :, -1]
-            fluid.mpz.data = vz_zp * rho
+            fluid.mmz.data[:, :, :-1] = vz[:, :, :-1] * rho[:, :, :-1]
+            fluid.mpz.data[:, :, :-1] = vz[:, :, 1:] * rho[:, :, :-1]
     else:
         # CPU implementation
         ymed = grid.ymed
         
         if grid.coordsys.name == "SPHERICAL":
-            for k in range(nz):
-                kp1 = min(k + 1, nz - 1)
+            for k in range(nz - 1):
+                kp1 = k + 1
                 for j in range(ny):
                     r = ymed[j]
                     for i in range(nx):
                         fluid.mmz.data[i, j, k] = vz[i, j, k] * r * rho[i, j, k]
                         fluid.mpz.data[i, j, k] = vz[i, j, kp1] * r * rho[i, j, k]
         else:
-            for k in range(nz):
-                kp1 = min(k + 1, nz - 1)
+            for k in range(nz - 1):
+                kp1 = k + 1
                 for i in range(nx):
                     for j in range(ny):
                         fluid.mmz.data[i, j, k] = vz[i, j, k] * rho[i, j, k]

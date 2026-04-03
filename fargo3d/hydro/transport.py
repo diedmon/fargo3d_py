@@ -476,17 +476,13 @@ def _transport_y_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, en
     # VanLeerY_a(Density) -> VanLeerY_b(Density, DensStar) -> UpdateDensityY(Density)
     # ========================================
     
+    rho_old = density.clone()
+
     # Step 2a: VanLeerY_a - Compute slopes for density
-    slope_dens = _vanleer_y_a(density, zone_size_y)
+    slope_dens = _vanleer_y_a(rho_old, zone_size_y)
     
     # Step 2b: VanLeerY_b - Compute DensStar (upwinded interface values)
-    dens_star = _vanleer_y_b(density, slope_dens, vy_adv, zone_size_y, dt)
-    
-    # Step 2c: UpdateDensityY - Update density using DensStar
-    _update_density_y_fargo3d_exact(density, dens_star, vy_adv, surf_y, cell_volume, dt)
-    
-    # Apply density floor
-    density.clamp_(min=1e-11)
+    dens_star = _vanleer_y_b(rho_old, slope_dens, vy_adv, zone_size_y, dt)
 
     # ========================================
     # Step 3: FARGO3D Y transport for MOMENTA
@@ -494,22 +490,26 @@ def _transport_y_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, en
     # ========================================
     
     # Transport momentum_x
-    div_rho_x = momentum_x / (density + 1e-30)
+    div_rho_x = momentum_x / (rho_old + 1e-30)
     slope_x = _vanleer_y_a(div_rho_x, zone_size_y)
     qs_x = _vanleer_y_b(div_rho_x, slope_x, vy_adv, zone_size_y, dt)
-    _update_y_exact(momentum_x, qs_x, vy_adv, surf_y, cell_volume, dt)
+    _update_y_exact(momentum_x, qs_x, dens_star, vy_adv, surf_y, cell_volume, dt)
     
     # Transport momentum_y
-    div_rho_y = momentum_y / (density + 1e-30)
+    div_rho_y = momentum_y / (rho_old + 1e-30)
     slope_y = _vanleer_y_a(div_rho_y, zone_size_y)
     qs_y = _vanleer_y_b(div_rho_y, slope_y, vy_adv, zone_size_y, dt)
-    _update_y_exact(momentum_y, qs_y, vy_adv, surf_y, cell_volume, dt)
+    _update_y_exact(momentum_y, qs_y, dens_star, vy_adv, surf_y, cell_volume, dt)
     
     # Transport momentum_z
-    div_rho_z = momentum_z / (density + 1e-30)
+    div_rho_z = momentum_z / (rho_old + 1e-30)
     slope_z = _vanleer_y_a(div_rho_z, zone_size_y)
     qs_z = _vanleer_y_b(div_rho_z, slope_z, vy_adv, zone_size_y, dt)
-    _update_y_exact(momentum_z, qs_z, vy_adv, surf_y, cell_volume, dt)
+    _update_y_exact(momentum_z, qs_z, dens_star, vy_adv, surf_y, cell_volume, dt)
+
+    # Step 2c: UpdateDensityY - Update density using DensStar
+    _update_density_y_fargo3d_exact(density, dens_star, vy_adv, surf_y, cell_volume, dt)
+    density.clamp_(min=1e-11)
 
     # ========================================
     # Step 4: Reconstruct velocities from momenta
@@ -621,17 +621,13 @@ def _transport_z_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, en
     # VanLeerZ_a(Density) -> VanLeerZ_b(Density, DensStar) -> UpdateDensityZ(Density)
     # ========================================
     
+    rho_old = density.clone()
+
     # Step 2a: VanLeerZ_a - Compute slopes for density
-    slope_dens = _vanleer_z_a(density, zone_size_z)
+    slope_dens = _vanleer_z_a(rho_old, zone_size_z)
     
     # Step 2b: VanLeerZ_b - Compute DensStar (upwinded interface values)
-    dens_star = _vanleer_z_b(density, slope_dens, vz_adv, zone_size_z, dt)
-    
-    # Step 2c: UpdateDensityZ - Update density using DensStar
-    _update_density_z_fargo3d_exact(density, dens_star, vz_adv, surf_z, cell_volume, dt)
-    
-    # Apply density floor
-    density.clamp_(min=1e-11)
+    dens_star = _vanleer_z_b(rho_old, slope_dens, vz_adv, zone_size_z, dt)
 
     # ========================================
     # Step 3: FARGO3D Z transport for MOMENTA
@@ -642,22 +638,26 @@ def _transport_z_gpu(density, vx_adv, vy_adv, vz_adv, vx_out, vy_out, vz_out, en
     # The transported quantity is m/rho = v (specific momentum)
     
     # Transport momentum_x
-    div_rho_x = momentum_x / (density + 1e-30)
+    div_rho_x = momentum_x / (rho_old + 1e-30)
     slope_x = _vanleer_z_a(div_rho_x, zone_size_z)
     qs_x = _vanleer_z_b(div_rho_x, slope_x, vz_adv, zone_size_z, dt)
-    _update_z_exact(momentum_x, qs_x, vz_adv, surf_z, cell_volume, dt)
+    _update_z_exact(momentum_x, qs_x, dens_star, vz_adv, surf_z, cell_volume, dt)
     
     # Transport momentum_y
-    div_rho_y = momentum_y / (density + 1e-30)
+    div_rho_y = momentum_y / (rho_old + 1e-30)
     slope_y = _vanleer_z_a(div_rho_y, zone_size_z)
     qs_y = _vanleer_z_b(div_rho_y, slope_y, vz_adv, zone_size_z, dt)
-    _update_z_exact(momentum_y, qs_y, vz_adv, surf_z, cell_volume, dt)
+    _update_z_exact(momentum_y, qs_y, dens_star, vz_adv, surf_z, cell_volume, dt)
     
     # Transport momentum_z
-    div_rho_z = momentum_z / (density + 1e-30)
+    div_rho_z = momentum_z / (rho_old + 1e-30)
     slope_z = _vanleer_z_a(div_rho_z, zone_size_z)
     qs_z = _vanleer_z_b(div_rho_z, slope_z, vz_adv, zone_size_z, dt)
-    _update_z_exact(momentum_z, qs_z, vz_adv, surf_z, cell_volume, dt)
+    _update_z_exact(momentum_z, qs_z, dens_star, vz_adv, surf_z, cell_volume, dt)
+
+    # Step 2c: UpdateDensityZ - Update density using DensStar
+    _update_density_z_fargo3d_exact(density, dens_star, vz_adv, surf_z, cell_volume, dt)
+    density.clamp_(min=1e-11)
 
     # ========================================
     # Step 4: Reconstruct velocities from momenta
@@ -2006,7 +2006,7 @@ def _update_density_z_fargo3d_exact(rho, dens_star, vz, surf_z, vol, dt):
     rho.clamp_(min=1e-15)
 
 
-def _update_z_exact(field, qs, vz, surf_z, vol, dt):
+def _update_z_exact(field, qs, dens_star, vz, surf_z, vol, dt):
     """
     Update a field using FARGO3D's UpdateZ algorithm.
     
@@ -2028,6 +2028,10 @@ def _update_z_exact(field, qs, vz, surf_z, vol, dt):
     qs_kp1 = torch.zeros_like(qs)
     qs_kp1[:, :, :-1] = qs[:, :, 1:]
     qs_kp1[:, :, -1] = qs[:, :, -1]
+
+    dens_star_kp1 = torch.zeros_like(dens_star)
+    dens_star_kp1[:, :, :-1] = dens_star[:, :, 1:]
+    dens_star_kp1[:, :, -1] = dens_star[:, :, -1]
     
     vz_kp1 = torch.zeros_like(vz)
     vz_kp1[:, :, :-1] = vz[:, :, 1:]
@@ -2038,8 +2042,8 @@ def _update_z_exact(field, qs, vz, surf_z, vol, dt):
     surf_z_kp1[:, :, -1] = surf_z[:, :, -1]
     
     # Flux formula
-    flux_in = vz * qs * surf_z
-    flux_out = vz_kp1 * qs_kp1 * surf_z_kp1
+    flux_in = vz * qs * dens_star * surf_z
+    flux_out = vz_kp1 * qs_kp1 * dens_star_kp1 * surf_z_kp1
     
     # Update
     field[:, :, :size_z] += (flux_in[:, :, :size_z] - flux_out[:, :, :size_z]) * dt / (vol[:, :, :size_z] + 1e-30)
@@ -2161,7 +2165,7 @@ def _update_density_y_fargo3d_exact(rho, dens_star, vy, surf_y, vol, dt):
     rho.clamp_(min=1e-15)
 
 
-def _update_y_exact(field, qs, vy, surf_y, vol, dt):
+def _update_y_exact(field, qs, dens_star, vy, surf_y, vol, dt):
     """
     Update a field using FARGO3D's UpdateY algorithm.
     """
@@ -2172,6 +2176,10 @@ def _update_y_exact(field, qs, vy, surf_y, vol, dt):
     qs_jp1 = torch.zeros_like(qs)
     qs_jp1[:, :-1, :] = qs[:, 1:, :]
     qs_jp1[:, -1, :] = qs[:, -1, :]
+
+    dens_star_jp1 = torch.zeros_like(dens_star)
+    dens_star_jp1[:, :-1, :] = dens_star[:, 1:, :]
+    dens_star_jp1[:, -1, :] = dens_star[:, -1, :]
     
     vy_jp1 = torch.zeros_like(vy)
     vy_jp1[:, :-1, :] = vy[:, 1:, :]
@@ -2182,8 +2190,8 @@ def _update_y_exact(field, qs, vy, surf_y, vol, dt):
     surf_y_jp1[:, -1, :] = surf_y[:, -1, :]
     
     # Flux formula
-    flux_in = vy * qs * surf_y
-    flux_out = vy_jp1 * qs_jp1 * surf_y_jp1
+    flux_in = vy * qs * dens_star * surf_y
+    flux_out = vy_jp1 * qs_jp1 * dens_star_jp1 * surf_y_jp1
     
     # Update
     field[:, :size_y, :] += (flux_in[:, :size_y, :] - flux_out[:, :size_y, :]) * dt / (vol[:, :size_y, :] + 1e-30)
