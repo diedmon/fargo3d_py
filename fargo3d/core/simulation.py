@@ -510,16 +510,6 @@ class Simulation:
                 if step_dt<1e-8:
                     raise RuntimeError(f"Time step too small at step {i}: dt={step_dt:.2e}, dtemp={dtemp:.2e}. Simulation may be unstable.")
                 
-                # CRITICAL: Clamp velocities to prevent explosion when density hits floor
-                # When density reaches 1e-11, velocity reconstruction can produce huge values
-                # This follows FARGO3D's implicit behavior where velocity is limited by physical considerations
-                VELOCITY_MAX = 10.0  # Maximum allowed velocity (Keplerian is ~1.0)
-                for fluid in self.fluids:
-                    if HAS_TORCH and isinstance(fluid.vx.data, torch.Tensor):
-                        fluid.vx.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
-                        fluid.vy.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
-                        fluid.vz.data.clamp_(-VELOCITY_MAX, VELOCITY_MAX)
-
                 # Transport step
                 self.transport(step_dt)
 
@@ -531,44 +521,12 @@ class Simulation:
                         fluid.density.data.clamp_(min=DENSITY_FLOOR)
                     else:
                         fluid.density.data = np.maximum(fluid.density.data, DENSITY_FLOOR)
-                
-                # CRITICAL: Apply velocity floors to prevent NaN from unphysical values
-                # FARGO3D doesn't explicitly clamp velocities, but we need to prevent
-                # NaN propagation from division by very small values
-                VELOCITY_MAX = 10.0  # Maximum allowed velocity (should be ~Keplerian ~1.0)
-                for fluid in self.fluids:
-                    if HAS_TORCH and isinstance(fluid.vx.data, torch.Tensor):
-                        # Check for NaN and replace with Keplerian values
-                        if torch.any(torch.isnan(fluid.density.data)):
-                            print(f"WARNING: NaN detected in density at step {i}")
-                            # Replace NaN with floor value
-                            fluid.density.data = torch.where(
-                                torch.isnan(fluid.density.data),
-                                torch.full_like(fluid.density.data, DENSITY_FLOOR),
-                                fluid.density.data
-                            )
-                        if torch.any(torch.isnan(fluid.vx.data)):
-                            print(f"WARNING: NaN detected in vx at step {i}")
-                            # Replace NaN with 0 (will be corrected by boundary conditions)
-                            fluid.vx.data = torch.where(
-                                torch.isnan(fluid.vx.data),
-                                torch.zeros_like(fluid.vx.data),
-                                fluid.vx.data
-                            )
-                        if torch.any(torch.isnan(fluid.vy.data)):
-                            print(f"WARNING: NaN detected in vy at step {i}")
-                            fluid.vy.data = torch.where(
-                                torch.isnan(fluid.vy.data),
-                                torch.zeros_like(fluid.vy.data),
-                                fluid.vy.data
-                            )
-                        if torch.any(torch.isnan(fluid.vz.data)):
-                            print(f"WARNING: NaN detected in vz at step {i}")
-                            fluid.vz.data = torch.where(
-                                torch.isnan(fluid.vz.data),
-                                torch.zeros_like(fluid.vz.data),
-                                fluid.vz.data
-                            )
+
+                # Note: FARGO3D does NOT clamp velocities. Velocity fields are
+                # left unbounded — only density is floored at 1e-11. If NaN
+                # appear, the root cause is a numerical bug, not a clamping
+                # issue. Artificial velocity floors create O(1/Δx) gradients
+                # that collapse the CFL condition, as observed previously.
 
                 # Update time
                 dtemp += step_dt

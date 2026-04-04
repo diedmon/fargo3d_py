@@ -62,7 +62,8 @@ def compute_disk_planet_forces(
     roche_smoothing = 0.0 if params is None else params.get("ROCHESMOOTHING", 0.0)
     reference_radius = 1.0 if params is None else params.get("R0", 1.0)
     star_mass = 1.0 if params is None else params.get("MSTAR", 1.0)
-    
+    hill_cut_enabled = False if params is None else bool(params.get("HILLCUT", False))
+
     for planet in planetary_system.planets:
         if not planet.feel_disk:
             continue
@@ -71,14 +72,14 @@ def compute_disk_planet_forces(
         xp = planet.x
         yp = planet.y
         zp = planet.z
-        rp = np.sqrt(xp**2 + yp**2)
+        planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
+        rp = planet_distance
         
-        # Hill radius
-        hill_radius = rp * (planet.mass / 3.0) ** (1.0/3.0)
+        # FARGO3D compute_force.c uses the full 3D distance from the star here.
+        hill_radius = planet_distance * (planet.mass / (3.0 * star_mass)) ** (1.0 / 3.0)
         if roche_smoothing != 0.0:
             smoothing = hill_radius * roche_smoothing
         else:
-            planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
             smoothing = (
                 aspect_ratio
                 * (planet_distance / reference_radius) ** flaring_index
@@ -111,6 +112,7 @@ def compute_disk_planet_forces(
                     hill_radius,
                     smoothing,
                     gravitational_constant,
+                    hill_cut_enabled,
                     exclude_hill,
                     nx,
                     ny,
@@ -141,6 +143,7 @@ def compute_disk_planet_forces(
                     hill_radius,
                     smoothing,
                     gravitational_constant,
+                    hill_cut_enabled,
                     exclude_hill,
                     nx,
                     ny,
@@ -163,7 +166,7 @@ def compute_disk_planet_forces(
         planet.fz_ex_outer = fz_ex_outer
 
 
-def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
+def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
     """
     PyTorch/GPU implementation of force computation.
     """
@@ -216,7 +219,7 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     fz_cell = dz * inv_dist3
 
     hill_cut = torch.ones_like(fx_cell)
-    if exclude_hill:
+    if hill_cut_enabled and exclude_hill:
         ratio = r3d / (hill_radius + 1e-30)
         hill_cut = torch.where(
             ratio < 0.5,
@@ -245,7 +248,7 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     fy_outer = torch.sum(torch.where(outer_mask, fy_cell, torch.zeros_like(fx_cell)))
     fz_outer = torch.sum(torch.where(outer_mask, fz_cell, torch.zeros_like(fx_cell)))
 
-    if exclude_hill:
+    if hill_cut_enabled and exclude_hill:
         fx_ex_inner = torch.sum(torch.where(inner_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
         fy_ex_inner = torch.sum(torch.where(inner_mask, fy_cell * hill_cut, torch.zeros_like(fx_cell)))
         fz_ex_inner = torch.sum(torch.where(inner_mask, fz_cell * hill_cut, torch.zeros_like(fx_cell)))
@@ -277,7 +280,7 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     )
 
 
-def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
+def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
     """
     NumPy implementation of force computation.
     """
@@ -323,7 +326,7 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
                     dist2 = dx**2 + dy**2 + dz**2
                     planet_distance = np.sqrt(dist2)
                     hill_cut = 1.0
-                    if exclude_hill:
+                    if hill_cut_enabled and exclude_hill:
                         ratio = planet_distance / (hill_radius + 1e-30)
                         if ratio < 0.5:
                             hill_cut = 0.0
@@ -354,7 +357,7 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
                         fyhi_outer += fy * hill_cut
                         fzhi_outer += fz * hill_cut
 
-    if not exclude_hill:
+    if not (hill_cut_enabled and exclude_hill):
         fxhi_inner = 0.0
         fyhi_inner = 0.0
         fzhi_inner = 0.0
@@ -382,6 +385,8 @@ def compute_torque(
     fluid: 'Fluid',
     grid: 'Grid',
     planet: 'Planet',
+    params=None,
+    exclude_hill: bool = False,
 ) -> float:
     """
     Compute torque on planet from disk.
@@ -392,7 +397,9 @@ def compute_torque(
         fluid: Gas fluid
         grid: Grid object
         planet: Planet object
-    
+        params: Optional parameter set for smoothing/G/radius settings
+        exclude_hill: If True, apply the FARGO3D Hill-cut taper
+
     Returns:
         Total torque on planet
     """
@@ -405,14 +412,63 @@ def compute_torque(
     xp = planet.x
     yp = planet.y
     zp = planet.z
+    gravitational_constant = 1.0 if params is None else params.get("G", 1.0)
+    aspect_ratio = 0.05 if params is None else params.get("ASPECTRATIO", 0.05)
+    flaring_index = 0.0 if params is None else params.get("FLARINGINDEX", 0.0)
+    thickness_smoothing = 0.0 if params is None else params.get("THICKNESSSMOOTHING", 0.0)
+    roche_smoothing = 0.0 if params is None else params.get("ROCHESMOOTHING", 0.0)
+    reference_radius = 1.0 if params is None else params.get("R0", 1.0)
+    star_mass = 1.0 if params is None else params.get("MSTAR", 1.0)
+    hill_cut_enabled = False if params is None else bool(params.get("HILLCUT", False))
+    if exclude_hill and not hill_cut_enabled:
+        return 0.0
+    planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
+    hill_radius = planet_distance * (planet.mass / (3.0 * star_mass)) ** (1.0 / 3.0)
+    if roche_smoothing != 0.0:
+        smoothing = hill_radius * roche_smoothing
+    else:
+        smoothing = (
+            aspect_ratio
+            * (planet_distance / reference_radius) ** flaring_index
+            * planet_distance
+            * thickness_smoothing
+        )
     
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        return _compute_torque_torch(density, grid, xp, yp, zp, planet.mass, nx, ny, nz)
+        return _compute_torque_torch(
+            density,
+            grid,
+            xp,
+            yp,
+            zp,
+            smoothing,
+            hill_radius,
+            gravitational_constant,
+            hill_cut_enabled,
+            exclude_hill,
+            nx,
+            ny,
+            nz,
+        )
     else:
-        return _compute_torque_numpy(density, grid, xp, yp, zp, planet.mass, nx, ny, nz)
+        return _compute_torque_numpy(
+            density,
+            grid,
+            xp,
+            yp,
+            zp,
+            smoothing,
+            hill_radius,
+            gravitational_constant,
+            hill_cut_enabled,
+            exclude_hill,
+            nx,
+            ny,
+            nz,
+        )
 
 
-def _compute_torque_torch(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
+def _compute_torque_torch(density, grid, xp, yp, zp, smoothing, hill_radius, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
     """
     PyTorch/GPU implementation of torque computation.
     """
@@ -454,12 +510,25 @@ def _compute_torque_torch(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
     
     # Mass in each cell
     dm = density * volumes
-    
-    # Torque: tau = planet_mass * dm * (xp*dy - yp*dx) / r^3
-    r3 = r3d * r3d * r3d
-    r3 = torch.where(r3 > 0, r3, torch.ones_like(r3))  # Avoid division by zero
-    
-    torque_cell = planet_mass * dm * (xp * dy - yp * dx) / r3
+    dist2 = dx * dx + dy * dy + dz * dz
+    softened_dist2 = dist2 + smoothing * smoothing
+    softened_dist = torch.sqrt(softened_dist2)
+    inv_dist3 = gravitational_constant * dm / (softened_dist2 * softened_dist + 1e-30)
+
+    if hill_cut_enabled and exclude_hill:
+        ratio = r3d / (hill_radius + 1e-30)
+        hill_cut = torch.where(
+            ratio < 0.5,
+            torch.zeros_like(ratio),
+            torch.where(
+                ratio > 1.0,
+                torch.ones_like(ratio),
+                torch.sin((ratio - 0.5) * np.pi) ** 2,
+            ),
+        )
+        inv_dist3 = inv_dist3 * hill_cut
+
+    torque_cell = (xp * dy - yp * dx) * inv_dist3
     
     # Sum total torque
     total_torque = torch.sum(torque_cell)
@@ -467,7 +536,7 @@ def _compute_torque_torch(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
     return total_torque.item()
 
 
-def _compute_torque_numpy(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
+def _compute_torque_numpy(density, grid, xp, yp, zp, smoothing, hill_radius, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
     """
     NumPy implementation of torque computation.
     """
@@ -484,18 +553,25 @@ def _compute_torque_numpy(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
                 dy = yc - yp
                 dz = zc - zp
                 r = np.sqrt(dx**2 + dy**2 + dz**2)
-                
+
                 if r > 0:
-                    # Cell volume
                     dV = grid.get_volume(i, j, k)
-                    
-                    # Mass in cell
                     dm = density[i, j, k] * dV
-                    
-                    # Torque: tau = r x F = (x*Fy - y*Fx)
-                    torque = planet_mass * dm * (xp * dy - yp * dx) / (r**3)
-                    total_torque += torque
-    
+                    dist2 = dx**2 + dy**2 + dz**2
+                    hill_cut = 1.0
+                    if hill_cut_enabled and exclude_hill:
+                        ratio = r / (hill_radius + 1e-30)
+                        if ratio < 0.5:
+                            hill_cut = 0.0
+                        elif ratio > 1.0:
+                            hill_cut = 1.0
+                        else:
+                            hill_cut = np.sin((ratio - 0.5) * np.pi) ** 2
+                    dist2 += smoothing * smoothing
+                    distance = np.sqrt(dist2)
+                    inv_dist3 = gravitational_constant * dm / (dist2 * distance)
+                    total_torque += (xp * dy - yp * dx) * inv_dist3 * hill_cut
+
     return total_torque
 
 

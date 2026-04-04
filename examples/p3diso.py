@@ -67,9 +67,9 @@ def get_p3diso_config() -> Dict[str, Any]:
         # You can add multiple planets to this list
         'PLANETS': [
             {
-                'name': 'Jupiter',
+                'name': 'SuperEarth',
                 'distance': 1.0,       # Orbital distance (semi-major axis)
-                'mass': 1e-3,          # Planet mass (in code units, 1e-5 = 3.3 Earth masses for solar mass star)
+                'mass': 1e-5,          # SuperEarth mass (matching p3diso.par's planets/SuperEarth.cfg)
                 'accretion': 0.0,      # Accretion rate (0 = no accretion)
                 'feels_disk': False,   # Planet feels disk gravity
                 'feels_others': False, # Planet feels other planets
