@@ -1032,6 +1032,36 @@ class Simulation:
             print(f"  Physical time: {self.time_info.physical_time:.6f}")
             print(f"  dt: {self.time_info.dt:.6e}")
 
+            # Restore grid geometry from the saved state.
+            # The CFD grid may differ subtly from fresh parameter-derived grids,
+            # causing incorrect CFL (wrong cell sizes). Always load grid from file.
+            if 'grid' in f:
+                grid_group = f['grid']
+                for key_attr in ('nx', 'ny', 'nz'):
+                    if key_attr in grid_group.attrs:
+                        print(f"  Grid {key_attr}: {grid_group.attrs[key_attr]}")
+
+                # Restore cell boundary arrays (these define the mesh)
+                for key in ('xmed', 'ymed', 'zmed', 'xmin', 'ymin', 'zmin', 'dx', 'dy', 'dz'):
+                    if key in grid_group:
+                        arr = np.array(grid_group[key])
+                        existing = getattr(self.grid, key, None)
+                        if existing is not None:
+                            if len(existing) == len(arr):
+                                np.copyto(existing, arr)
+                                print(f"  Restored grid.{key} (length {len(arr)})")
+                            else:
+                                print(
+                                    f"  Warning: grid.{key} length mismatch "
+                                    f"(file={len(arr)}, current={len(existing)}), skipping"
+                                )
+                        else:
+                            print(f"  Note: grid has no attribute '{key}', storing as fallback")
+                            setattr(self.grid, key, arr)
+                else:
+                    # 'for' completed without break; check if any grid data was found
+                    pass
+
             # Load fluid fields
             for fluid in self.fluids:
                 if fluid.name not in f:
@@ -1107,8 +1137,21 @@ class Simulation:
                 load_to_field(fluid.vy, 'vy')
                 load_to_field(fluid.vz, 'vz')
 
-                # Load energy if present
-                if fluid.energy is not None and 'energy' in fluid_group:
+                # Load energy if present in the HDF5 file.
+                # The energy field may not have been allocated yet (e.g., for
+                # locally isothermal simulations where it is not required at the
+                # field level during CFL).  Allocate it here so the data can be
+                # loaded correctly.
+                if 'energy' in fluid_group:
+                    if fluid.energy is None:
+                        fluid.energy = Field(
+                            name=f"{fluid.name}_energy",
+                            nx=grid_group.attrs['nx'],
+                            ny=grid_group.attrs['ny'],
+                            nz=grid_group.attrs['nz'],
+                            grid=self.grid,
+                            use_gpu=fluid.use_gpu,
+                        )
                     load_to_field(fluid.energy, 'energy')
 
         print(f"  Successfully loaded state from {hdf5_path}")
