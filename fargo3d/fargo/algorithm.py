@@ -757,30 +757,38 @@ def _advect_shift_numpy(
     nghx: int,
     nx_active: int,
 ):
-    """NumPy implementation of shift advection.
+    """
+    NumPy implementation of shift advection.
+    
+    CRITICAL: This matches FARGO3D's advect_shift.c exactly:
+    - Shift ALL cells in X (including ghost cells)
+    - itarget wraps to [NGHX, NX+NGHX) range
+    - nshift is applied per (j, k) across the full YZ domain
 
     FARGO3D logic (advect_shift.c line 50-54):
     - itarget = i - nshift
+    - Wrap itarget to [NGHX, NX+NGHX) using while loops
     - aux[ll] = f[ltarget] where ltarget = ll - nshift
-    - This means: value at position (i - nshift) goes to position i
-    - If nshift > 0: material moves in +X direction (from lower to higher index)
-
-    NumPy np.roll(arr, shift):
-    - np.roll(arr, 1): elements move to the right (higher indices)
-    - This matches FARGO3D: value from lower index moves to higher index
-
-    So we use np.roll(field, shift) (positive shift, NOT -shift!)
     """
     field_new = field.copy()
-    x_start = nghx
-    x_stop = nghx + nx_active
-
-    for j in range(ny):
-        for k in range(nz):
-            shift = nshift[j, k]
-
-            if shift != 0:
-                field_new[x_start:x_stop, j, k] = np.roll(field[x_start:x_stop, j, k], shift)
+    
+    # Vectorized implementation
+    # Create index array for all X positions: [0, 1, 2, ..., nx-1]
+    # Shape: (nx, 1, 1) for broadcasting over (ny, nz)
+    i_idx = np.arange(nx, dtype=np.int64).reshape(-1, 1, 1)
+    
+    # nshift is shape (ny, nz), broadcast to (nx, ny, nz)
+    # Compute itarget = i - nshift for each (i, j, k)
+    itarget = i_idx - nshift.astype(np.int64)[np.newaxis, :, :]
+    
+    # Wrap itarget to [NGHX, NGHX + NX_ACTIVE) range
+    # This is equivalent to: ((itarget - NGHX) % NX_ACTIVE) + NGHX
+    src_idx = ((itarget - nghx) % nx_active) + nghx
+    
+    # Gather values from source indices
+    # For each position (i, j, k), we want field[src_idx[i,j,k], j, k]
+    # Use advanced indexing with np.take_along_axis
+    field_new = np.take_along_axis(field, src_idx, axis=0)
 
     np.copyto(field, field_new)
 
@@ -794,24 +802,23 @@ def _advect_shift_torch(
     nghx: int,
     nx_active: int,
 ):
-    """Optimized PyTorch implementation of shift advection for GPU.
+    """
+    Optimized PyTorch implementation of shift advection for GPU.
+    
+    CRITICAL: This matches FARGO3D's advect_shift.c exactly:
+    - Shift ALL cells in X (including ghost cells)
+    - itarget wraps to [NGHX, NX+NGHX) range
+    - nshift is applied per (j, k) across the full YZ domain
 
     FARGO3D logic (advect_shift.c line 50-54):
     - itarget = i - nshift
+    - Wrap itarget to [NGHX, NX+NGHX) using while loops
     - aux[ll] = f[ltarget] where ltarget = ll - nshift
-    - This means: value at position (i - nshift) goes to position i
-    - If nshift > 0: material moves in +X direction (from lower to higher index)
-
-    torch.roll(arr, shifts):
-    - torch.roll(arr, 1): elements move to the right (higher indices)
-    - This matches FARGO3D: value from lower index moves to higher index
-
-    So we use torch.roll(field, shift) (positive shift, NOT -shift!)
 
     GPU Optimization:
-    - Vectorized using torch.gather instead of Python loops
-    - Avoids .item() calls that cause GPU→CPU synchronization
-    - Single kernel launch instead of ny*nz individual rolls
+    - Fully vectorized using index arithmetic
+    - Single kernel launch, no Python loops over cells
+    - Handles ghost cells correctly with modulo arithmetic
     """
     if nx == 0 or ny == 0 or nz == 0 or nx_active <= 0:
         return
@@ -820,14 +827,31 @@ def _advect_shift_torch(
     if torch.all(nshift == 0):
         return
 
-    x_start = nghx
-    x_stop = nghx + nx_active
-    active = field[x_start:x_stop, :, :]
-
-    i_idx = torch.arange(nx_active, device=field.device, dtype=torch.long).view(-1, 1, 1)
-    src_idx = (i_idx - nshift.long()) % nx_active
-
-    field[x_start:x_stop, :, :].copy_(torch.gather(active, 0, src_idx))
+    # Create index tensor for all X positions: [0, 1, 2, ..., nx-1]
+    # Shape: (nx, 1, 1) for broadcasting over (ny, nz)
+    i_idx = torch.arange(nx, device=field.device, dtype=torch.long).view(-1, 1, 1)
+    
+    # nshift is shape (ny, nz), broadcast to (nx, ny, nz)
+    # Compute itarget = i - nshift for each (i, j, k)
+    # itarget has shape (nx, ny, nz)
+    itarget = i_idx - nshift.long().unsqueeze(0)
+    
+    # Wrap itarget to [NGHX, NGHX + NX_ACTIVE) range
+    # FARGO3D's while loop logic:
+    #   while itarget < NGHX: itarget += NX_ACTIVE
+    #   while itarget >= NGHX + NX_ACTIVE: itarget -= NX_ACTIVE
+    # This is equivalent to: ((itarget - NGHX) % NX_ACTIVE) + NGHX
+    # But we need to handle negative values correctly for PyTorch's modulo
+    # PyTorch's % follows Python semantics: -1 % 5 = 4 (correct for us)
+    src_idx = ((itarget - nghx) % nx_active) + nghx
+    
+    # Gather values from source indices
+    # For each position (i, j, k), we want field[src_idx[i,j,k], j, k]
+    # torch.gather along dim=0 with src_idx picks the right values
+    field_new = torch.gather(field, 0, src_idx)
+    
+    # Copy result back to field
+    field.copy_(field_new)
 
 
 @jit(nopython=True, parallel=True)

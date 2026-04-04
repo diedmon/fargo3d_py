@@ -72,65 +72,115 @@ class AdvectShift:
             self._shift_numpy(field, nshift)
     
     def _shift_numpy(self, field: np.ndarray, nshift: np.ndarray):
-        """NumPy implementation of shift."""
+        """
+        NumPy implementation of shift.
+        
+        CRITICAL: This now matches FARGO3D's advect_shift.c exactly:
+        - Shift ALL cells in X (including ghost cells)
+        - itarget wraps to [NGHX, NX+NGHX) range
+        - nshift is applied per (j, k) across the full YZ domain
+        """
         field_new = field.copy()
-        x_start = self.nghx
-        x_stop = self.nghx + self.nx
+        size_x, size_y, size_z = field.shape
+        nx = self.nx
+        nghx = self.nghx
 
         if nshift.shape == field.shape[1:]:
-            y_start = 0
-            z_start = 0
+            # nshift covers full YZ domain (including ghosts) - this is what FARGO3D uses
             ny_work, nz_work = nshift.shape
+            j_offset = 0
+            k_offset = 0
         elif nshift.shape == (self.ny, self.nz):
-            y_start = self.nghy
-            z_start = self.nghz
+            # nshift covers only active YZ - extend to full domain by copying boundary values
+            # This ensures ghost Y/Z cells get the same shift as their nearest active cell
             ny_work, nz_work = nshift.shape
+            j_offset = self.nghy
+            k_offset = self.nghz
         else:
             raise ValueError(
                 f"nshift shape {nshift.shape} does not match field Y/Z shape {field.shape[1:]} "
                 f"or active shape {(self.ny, self.nz)}"
             )
 
-        for j in range(ny_work):
-            for k in range(nz_work):
-                shift = nshift[j, k]
+        # FARGO3D advect_shift.c: loop over ALL cells including ghosts
+        for j in range(size_y):
+            for k in range(size_z):
+                # Get shift value for this (j, k)
+                if nshift.shape == field.shape[1:]:
+                    shift = nshift[j, k]
+                else:
+                    # Map to active YZ region
+                    jj = min(max(j - j_offset, 0), ny_work - 1)
+                    kk = min(max(k - k_offset, 0), nz_work - 1)
+                    shift = nshift[jj, kk]
 
                 if shift != 0:
-                    # Match FARGO3D advect_shift.c: output[i] = input[i-nshift]
-                    jj = y_start + j
-                    kk = z_start + k
-                    field_new[x_start:x_stop, jj, kk] = np.roll(field[x_start:x_stop, jj, kk], shift)
+                    # FARGO3D: for each i, compute itarget = i - nshift
+                    # Then wrap itarget to [NGHX, NX+NGHX)
+                    for i in range(size_x):
+                        itarget = i - shift
+                        # Wrap to active X range (this is FARGO3D's while loop logic)
+                        while itarget < nghx:
+                            itarget += nx
+                        while itarget >= nx + nghx:
+                            itarget -= nx
+                        field_new[i, j, k] = field[itarget, j, k]
 
         np.copyto(field, field_new)
     
     def _shift_torch(self, field, nshift):
-        """PyTorch implementation of shift."""
+        """
+        PyTorch implementation of shift.
+        
+        CRITICAL: This now matches FARGO3D's advect_shift.c exactly:
+        - Shift ALL cells in X (including ghost cells)
+        - itarget wraps to [NGHX, NX+NGHX) range
+        - nshift is applied per (j, k) across the full YZ domain
+        """
         field_new = field.clone()
-        x_start = self.nghx
-        x_stop = self.nghx + self.nx
+        size_x, size_y, size_z = field.shape
+        nx = self.nx
+        nghx = self.nghx
 
         if tuple(nshift.shape) == tuple(field.shape[1:]):
-            y_start = 0
-            z_start = 0
+            # nshift covers full YZ domain (including ghosts)
             ny_work, nz_work = nshift.shape
+            j_offset = 0
+            k_offset = 0
         elif tuple(nshift.shape) == (self.ny, self.nz):
-            y_start = self.nghy
-            z_start = self.nghz
+            # nshift covers only active YZ
             ny_work, nz_work = nshift.shape
+            j_offset = self.nghy
+            k_offset = self.nghz
         else:
             raise ValueError(
                 f"nshift shape {tuple(nshift.shape)} does not match field Y/Z shape {tuple(field.shape[1:])} "
                 f"or active shape {(self.ny, self.nz)}"
             )
 
-        for j in range(ny_work):
-            for k in range(nz_work):
-                shift = nshift[j, k].item()
+        # FARGO3D advect_shift.c: loop over ALL cells including ghosts
+        for j in range(size_y):
+            for k in range(size_z):
+                # Get shift value for this (j, k)
+                if tuple(nshift.shape) == tuple(field.shape[1:]):
+                    shift = nshift[j, k].item()
+                else:
+                    # Map to active YZ region
+                    jj = min(max(j - j_offset, 0), ny_work - 1)
+                    kk = min(max(k - k_offset, 0), nz_work - 1)
+                    shift = nshift[jj, kk].item()
 
                 if shift != 0:
-                    jj = y_start + j
-                    kk = z_start + k
-                    field_new[x_start:x_stop, jj, kk] = torch.roll(field[x_start:x_stop, jj, kk], shift)
+                    # FARGO3D: for each i, compute itarget = i - nshift
+                    # Then wrap itarget to [NGHX, NX+NGHX)
+                    for i in range(size_x):
+                        itarget = i - shift
+                        # Wrap to active X range
+                        while itarget < nghx:
+                            itarget += nx
+                        while itarget >= nx + nghx:
+                            itarget -= nx
+                        field_new[i, j, k] = field[itarget, j, k]
 
         field.copy_(field_new)
     
