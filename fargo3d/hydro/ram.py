@@ -70,9 +70,9 @@ class RAMAdvection:
         # Allocate work arrays
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
-            self.slope = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.ustar_min = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.phi_star_min = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
+            self.slope = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.ustar_min = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.phi_star_min = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
         else:
             self.slope = np.zeros((nx, ny, nz), dtype=np.float64)
             self.ustar_min = torch.zeros((nx, ny, nz), dtype=np.float64)

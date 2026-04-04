@@ -100,11 +100,11 @@ class StockholmDamping:
 
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
-            self.density0 = torch.zeros((ny, nz), device=device, dtype=torch.float32)
-            self.vx0 = torch.zeros((ny, nz), device=device, dtype=torch.float32)
-            self.vy0 = torch.zeros((ny, nz), device=device, dtype=torch.float32)
-            self.vz0 = torch.zeros((ny, nz), device=device, dtype=torch.float32)
-            self.energy0 = torch.zeros((ny, nz), device=device, dtype=torch.float32) if params.get('ADIABATIC', False) else None
+            self.density0 = torch.zeros((ny, nz), device=device, dtype=torch.float64)
+            self.vx0 = torch.zeros((ny, nz), device=device, dtype=torch.float64)
+            self.vy0 = torch.zeros((ny, nz), device=device, dtype=torch.float64)
+            self.vz0 = torch.zeros((ny, nz), device=device, dtype=torch.float64)
+            self.energy0 = torch.zeros((ny, nz), device=device, dtype=torch.float64) if params.get('ADIABATIC', False) else None
         else:
             self.density0 = np.zeros((ny, nz), dtype=np.float64)
             self.vx0 = np.zeros((ny, nz), dtype=np.float64)

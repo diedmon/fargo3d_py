@@ -409,15 +409,15 @@ def substep1_y(
         potential: Gravitational potential field (optional)
     """
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(vy_temp):
-        vy_temp = torch.tensor(vy_temp, dtype=torch.float32)
+        vy_temp = torch.tensor(vy_temp, dtype=torch.float64)
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
 
     # FARGO3D line 149: vy_temp[ll] = vy[ll]
     vy_temp.copy_(vy)
@@ -632,15 +632,15 @@ def substep1_z(
         omega_frame: Frame rotation rate (default 0.0)
     """
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(vz_temp):
-        vz_temp = torch.tensor(vz_temp, dtype=torch.float32)
+        vz_temp = torch.tensor(vz_temp, dtype=torch.float64)
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
     
     # FARGO3D line 178: vz_temp[ll] = vz[ll]
     vz_temp.copy_(vz)
@@ -813,13 +813,13 @@ def substep2_a(fluid: 'Fluid', grid: 'Grid', dt: float):
     
     # Ensure tensors
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(rho):
-        rho = torch.tensor(rho, dtype=torch.float32)
+        rho = torch.tensor(rho, dtype=torch.float64)
     
     device = vx.device
     dtype = vx.dtype
@@ -888,19 +888,19 @@ def substep2_b(fluid: 'Fluid', grid: 'Grid', dt: float):
     
     # Ensure tensors
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(vx_temp):
-        vx_temp = torch.tensor(vx_temp, dtype=torch.float32)
+        vx_temp = torch.tensor(vx_temp, dtype=torch.float64)
     if not torch.is_tensor(vy_temp):
-        vy_temp = torch.tensor(vy_temp, dtype=torch.float32)
+        vy_temp = torch.tensor(vy_temp, dtype=torch.float64)
     if not torch.is_tensor(vz_temp):
-        vz_temp = torch.tensor(vz_temp, dtype=torch.float32)
+        vz_temp = torch.tensor(vz_temp, dtype=torch.float64)
     if not torch.is_tensor(rho):
-        rho = torch.tensor(rho, dtype=torch.float32)
+        rho = torch.tensor(rho, dtype=torch.float64)
     
     device = vx.device
     dtype = vx.dtype
@@ -1124,15 +1124,15 @@ def substep3(fluid: 'Fluid', grid: 'Grid', dt: float, gamma: float):
     
     # Ensure all inputs are torch tensors
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(energy):
-        energy = torch.tensor(energy, dtype=torch.float32)
+        energy = torch.tensor(energy, dtype=torch.float64)
     
     device = density.device
     dtype = density.dtype
@@ -1175,9 +1175,9 @@ def compute_momentum_x(density, vx):
     Compute X momentum (rho * vx) using GPU.
     """
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     
     return density * vx
 
@@ -1187,10 +1187,10 @@ def divide_by_rho(momentum, density, velocity):
     Divide momentum by density to get velocity using GPU.
     """
     if not torch.is_tensor(momentum):
-        momentum = torch.tensor(momentum, dtype=torch.float32)
+        momentum = torch.tensor(momentum, dtype=torch.float64)
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
     if not torch.is_tensor(velocity):
-        velocity = torch.tensor(velocity, dtype=torch.float32)
+        velocity = torch.tensor(velocity, dtype=torch.float64)
     
     velocity.copy_(momentum / (density + 1e-30))

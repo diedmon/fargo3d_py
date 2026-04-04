@@ -87,12 +87,12 @@ class ShearingBoxBC:
         nx = grid.nx
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
-            self.buffer = torch.zeros(nx, device=device, dtype=torch.float32)
-            self.slope = torch.zeros(nx, device=device, dtype=torch.float32)
-            self.ql = torch.zeros(nx, device=device, dtype=torch.float32)
-            self.qr = torch.zeros(nx, device=device, dtype=torch.float32)
-            self.qh = torch.zeros(nx, device=device, dtype=torch.float32)
-            self.qs = torch.zeros(nx, device=device, dtype=torch.float32)
+            self.buffer = torch.zeros(nx, device=device, dtype=torch.float64)
+            self.slope = torch.zeros(nx, device=device, dtype=torch.float64)
+            self.ql = torch.zeros(nx, device=device, dtype=torch.float64)
+            self.qr = torch.zeros(nx, device=device, dtype=torch.float64)
+            self.qh = torch.zeros(nx, device=device, dtype=torch.float64)
+            self.qs = torch.zeros(nx, device=device, dtype=torch.float64)
         else:
             self.buffer = np.zeros(nx, dtype=np.float64)
             self.slope = np.zeros(nx, dtype=np.float64)

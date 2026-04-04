@@ -67,9 +67,9 @@ def get_p3diso_config() -> Dict[str, Any]:
         # You can add multiple planets to this list
         'PLANETS': [
             {
-                'name': 'SuperEarth',
+                'name': 'Jupiter',
                 'distance': 1.0,       # Orbital distance (semi-major axis)
-                'mass': 1e-5,          # Planet mass (in code units, 1e-5 = 3.3 Earth masses for solar mass star)
+                'mass': 1e-3,          # Planet mass (in code units, 1e-5 = 3.3 Earth masses for solar mass star)
                 'accretion': 0.0,      # Accretion rate (0 = no accretion)
                 'feels_disk': False,   # Planet feels disk gravity
                 'feels_others': False, # Planet feels other planets
@@ -113,7 +113,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         'XMAX': 3.141592653589793,              # Azimuthal maximum (pi)
         
         # Output control parameters
-        'NTOT': 10001,                          # Total number of time steps
+        'NTOT': 201,                          # Total number of time steps
         'NINTERM': 10,                          # Time steps between outputs
         'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
         'OUTPUTDIR': 'outputs/p3diso',
@@ -612,8 +612,8 @@ def init_p3diso_conditions(sim: Simulation, adiabatic: bool = False):
     
     if use_gpu:
         # GPU implementation
-        y_3d = torch.tensor(ymed_full, device=device, dtype=torch.float32).view(1, -1, 1)
-        z_3d = torch.tensor(zmed_full, device=device, dtype=torch.float32).view(1, 1, -1)
+        y_3d = torch.tensor(ymed_full, device=device, dtype=torch.float64).view(1, -1, 1)
+        z_3d = torch.tensor(zmed_full, device=device, dtype=torch.float64).view(1, 1, -1)
         
         # Broadcast to [1, ny_tot, nz_tot]
         r = y_3d.expand(1, ny_tot, nz_tot)

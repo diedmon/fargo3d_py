@@ -72,9 +72,9 @@ class NonIdealMHD:
         # Initialize coefficient fields
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
-            self.eta_ohm = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.eta_ad = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.eta_hall = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
+            self.eta_ohm = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.eta_ad = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.eta_hall = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
         else:
             self.eta_ohm = np.zeros((nx, ny, nz), dtype=np.float64)
             self.eta_ad = np.zeros((nx, ny, nz), dtype=np.float64)
@@ -83,9 +83,9 @@ class NonIdealMHD:
         # EMF storage for Hall effect (needs separate storage)
         if self.eta_hall_const > 0:
             if HAS_TORCH and params.get('USE_GPU', False):
-                self.emfx_hall = torch.zeros((nx, ny + 1, nz + 1), device=device, dtype=torch.float32)
-                self.emfy_hall = torch.zeros((nx + 1, ny, nz + 1), device=device, dtype=torch.float32)
-                self.emfz_hall = torch.zeros((nx + 1, ny + 1, nz), device=device, dtype=torch.float32)
+                self.emfx_hall = torch.zeros((nx, ny + 1, nz + 1), device=device, dtype=torch.float64)
+                self.emfy_hall = torch.zeros((nx + 1, ny, nz + 1), device=device, dtype=torch.float64)
+                self.emfz_hall = torch.zeros((nx + 1, ny + 1, nz), device=device, dtype=torch.float64)
             else:
                 self.emfx_hall = np.zeros((nx, ny + 1, nz + 1), dtype=np.float64)
                 self.emfy_hall = np.zeros((nx + 1, ny, nz + 1), dtype=np.float64)

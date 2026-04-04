@@ -87,7 +87,20 @@ def compute_disk_planet_forces(
             )
         
         if HAS_TORCH and isinstance(density, torch.Tensor):
-            fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer = \
+            (
+                fx_inner,
+                fy_inner,
+                fz_inner,
+                fx_ex_inner,
+                fy_ex_inner,
+                fz_ex_inner,
+                fx_outer,
+                fy_outer,
+                fz_outer,
+                fx_ex_outer,
+                fy_ex_outer,
+                fz_ex_outer,
+            ) = \
                 _compute_forces_torch(
                     density,
                     grid,
@@ -104,7 +117,20 @@ def compute_disk_planet_forces(
                     nz,
                 )
         else:
-            fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer = \
+            (
+                fx_inner,
+                fy_inner,
+                fz_inner,
+                fx_ex_inner,
+                fy_ex_inner,
+                fz_ex_inner,
+                fx_outer,
+                fy_outer,
+                fz_outer,
+                fx_ex_outer,
+                fy_ex_outer,
+                fz_ex_outer,
+            ) = \
                 _compute_forces_numpy(
                     density,
                     grid,
@@ -121,13 +147,20 @@ def compute_disk_planet_forces(
                     nz,
                 )
         
-        # Store forces (for torque calculation)
+        # Store forces exactly like FARGO3D's ComputeForce() output:
+        # total inner/outer force and hill-excluded inner/outer force.
         planet.fx_inner = fx_inner
         planet.fy_inner = fy_inner
         planet.fz_inner = fz_inner
+        planet.fx_ex_inner = fx_ex_inner
+        planet.fy_ex_inner = fy_ex_inner
+        planet.fz_ex_inner = fz_ex_inner
         planet.fx_outer = fx_outer
         planet.fy_outer = fy_outer
         planet.fz_outer = fz_outer
+        planet.fx_ex_outer = fx_ex_outer
+        planet.fy_ex_outer = fy_ex_outer
+        planet.fz_ex_outer = fz_ex_outer
 
 
 def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
@@ -206,22 +239,42 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     outer_mask = ~inner_mask
     
     fx_inner = torch.sum(torch.where(inner_mask, fx_cell, torch.zeros_like(fx_cell)))
-    fy_inner = torch.sum(torch.where(inner_mask, fy_cell, torch.zeros_like(fy_cell)))
-    fz_inner = torch.sum(torch.where(inner_mask, fz_cell, torch.zeros_like(fz_cell)))
-    
+    fy_inner = torch.sum(torch.where(inner_mask, fy_cell, torch.zeros_like(fx_cell)))
+    fz_inner = torch.sum(torch.where(inner_mask, fz_cell, torch.zeros_like(fx_cell)))
     fx_outer = torch.sum(torch.where(outer_mask, fx_cell, torch.zeros_like(fx_cell)))
-    fy_outer = torch.sum(torch.where(outer_mask, fy_cell, torch.zeros_like(fy_cell)))
-    fz_outer = torch.sum(torch.where(outer_mask, fz_cell, torch.zeros_like(fz_cell)))
+    fy_outer = torch.sum(torch.where(outer_mask, fy_cell, torch.zeros_like(fx_cell)))
+    fz_outer = torch.sum(torch.where(outer_mask, fz_cell, torch.zeros_like(fx_cell)))
 
     if exclude_hill:
-        fx_inner = torch.sum(torch.where(inner_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
-        fy_inner = torch.sum(torch.where(inner_mask, fy_cell * hill_cut, torch.zeros_like(fy_cell)))
-        fz_inner = torch.sum(torch.where(inner_mask, fz_cell * hill_cut, torch.zeros_like(fz_cell)))
-        fx_outer = torch.sum(torch.where(outer_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
-        fy_outer = torch.sum(torch.where(outer_mask, fy_cell * hill_cut, torch.zeros_like(fy_cell)))
-        fz_outer = torch.sum(torch.where(outer_mask, fz_cell * hill_cut, torch.zeros_like(fz_cell)))
-    
-    return fx_inner.item(), fy_inner.item(), fz_inner.item(), fx_outer.item(), fy_outer.item(), fz_outer.item()
+        fx_ex_inner = torch.sum(torch.where(inner_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fy_ex_inner = torch.sum(torch.where(inner_mask, fy_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fz_ex_inner = torch.sum(torch.where(inner_mask, fz_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fx_ex_outer = torch.sum(torch.where(outer_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fy_ex_outer = torch.sum(torch.where(outer_mask, fy_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fz_ex_outer = torch.sum(torch.where(outer_mask, fz_cell * hill_cut, torch.zeros_like(fx_cell)))
+    else:
+        zero = torch.zeros((), device=device, dtype=dtype)
+        fx_ex_inner = zero
+        fy_ex_inner = zero
+        fz_ex_inner = zero
+        fx_ex_outer = zero
+        fy_ex_outer = zero
+        fz_ex_outer = zero
+
+    return (
+        fx_inner.item(),
+        fy_inner.item(),
+        fz_inner.item(),
+        fx_ex_inner.item(),
+        fy_ex_inner.item(),
+        fz_ex_inner.item(),
+        fx_outer.item(),
+        fy_outer.item(),
+        fz_outer.item(),
+        fx_ex_outer.item(),
+        fy_ex_outer.item(),
+        fz_ex_outer.item(),
+    )
 
 
 def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
@@ -301,10 +354,28 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
                         fyhi_outer += fy * hill_cut
                         fzhi_outer += fz * hill_cut
 
-    if exclude_hill:
-        return fxhi_inner, fyhi_inner, fzhi_inner, fxhi_outer, fyhi_outer, fzhi_outer
+    if not exclude_hill:
+        fxhi_inner = 0.0
+        fyhi_inner = 0.0
+        fzhi_inner = 0.0
+        fxhi_outer = 0.0
+        fyhi_outer = 0.0
+        fzhi_outer = 0.0
 
-    return fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer
+    return (
+        fx_inner,
+        fy_inner,
+        fz_inner,
+        fxhi_inner,
+        fyhi_inner,
+        fzhi_inner,
+        fx_outer,
+        fy_outer,
+        fz_outer,
+        fxhi_outer,
+        fyhi_outer,
+        fzhi_outer,
+    )
 
 
 def compute_torque(

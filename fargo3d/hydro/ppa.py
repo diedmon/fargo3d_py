@@ -76,11 +76,11 @@ class PPAAdvection:
         # Allocate work arrays
         if HAS_TORCH and params.get('USE_GPU', False):
             device = params.get('DEVICE', 'cuda')
-            self.slope = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.ql = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
-            self.qr = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
+            self.slope = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.ql = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
+            self.qr = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
             if self.use_steepener:
-                self.laplacian = torch.zeros((nx, ny, nz), device=device, dtype=torch.float32)
+                self.laplacian = torch.zeros((nx, ny, nz), device=device, dtype=torch.float64)
             else:
                 self.laplacian = None
         else:

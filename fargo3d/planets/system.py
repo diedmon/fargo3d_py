@@ -29,6 +29,18 @@ class Planet:
     accretion_rate: float = 0.0
     feel_disk: bool = True
     feel_others: bool = True
+    fx_inner: float = 0.0
+    fy_inner: float = 0.0
+    fz_inner: float = 0.0
+    fx_ex_inner: float = 0.0
+    fy_ex_inner: float = 0.0
+    fz_ex_inner: float = 0.0
+    fx_outer: float = 0.0
+    fy_outer: float = 0.0
+    fz_outer: float = 0.0
+    fx_ex_outer: float = 0.0
+    fy_ex_outer: float = 0.0
+    fz_ex_outer: float = 0.0
 
 
 class PlanetarySystem:

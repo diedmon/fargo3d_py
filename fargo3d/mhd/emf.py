@@ -47,23 +47,23 @@ def compute_emf(
     """
     # Ensure all inputs are torch tensors
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(bx):
-        bx = torch.tensor(bx, dtype=torch.float32)
+        bx = torch.tensor(bx, dtype=torch.float64)
     if not torch.is_tensor(by):
-        by = torch.tensor(by, dtype=torch.float32)
+        by = torch.tensor(by, dtype=torch.float64)
     if not torch.is_tensor(bz):
-        bz = torch.tensor(bz, dtype=torch.float32)
+        bz = torch.tensor(bz, dtype=torch.float64)
     if not torch.is_tensor(emfx):
-        emfx = torch.tensor(emfx, dtype=torch.float32)
+        emfx = torch.tensor(emfx, dtype=torch.float64)
     if not torch.is_tensor(emfy):
-        emfy = torch.tensor(emfy, dtype=torch.float32)
+        emfy = torch.tensor(emfy, dtype=torch.float64)
     if not torch.is_tensor(emfz):
-        emfz = torch.tensor(emfz, dtype=torch.float32)
+        emfz = torch.tensor(emfz, dtype=torch.float64)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     
@@ -159,17 +159,17 @@ def integrate_emf(
     """
     # Ensure all inputs are torch tensors
     if not torch.is_tensor(bx):
-        bx = torch.tensor(bx, dtype=torch.float32)
+        bx = torch.tensor(bx, dtype=torch.float64)
     if not torch.is_tensor(by):
-        by = torch.tensor(by, dtype=torch.float32)
+        by = torch.tensor(by, dtype=torch.float64)
     if not torch.is_tensor(bz):
-        bz = torch.tensor(bz, dtype=torch.float32)
+        bz = torch.tensor(bz, dtype=torch.float64)
     if not torch.is_tensor(emfx):
-        emfx = torch.tensor(emfx, dtype=torch.float32)
+        emfx = torch.tensor(emfx, dtype=torch.float64)
     if not torch.is_tensor(emfy):
-        emfy = torch.tensor(emfy, dtype=torch.float32)
+        emfy = torch.tensor(emfy, dtype=torch.float64)
     if not torch.is_tensor(emfz):
-        emfz = torch.tensor(emfz, dtype=torch.float32)
+        emfz = torch.tensor(emfz, dtype=torch.float64)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     

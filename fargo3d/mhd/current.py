@@ -40,17 +40,17 @@ def compute_current_density(
     """
     # Ensure all inputs are torch tensors
     if not torch.is_tensor(bx):
-        bx = torch.tensor(bx, dtype=torch.float32)
+        bx = torch.tensor(bx, dtype=torch.float64)
     if not torch.is_tensor(by):
-        by = torch.tensor(by, dtype=torch.float32)
+        by = torch.tensor(by, dtype=torch.float64)
     if not torch.is_tensor(bz):
-        bz = torch.tensor(bz, dtype=torch.float32)
+        bz = torch.tensor(bz, dtype=torch.float64)
     if not torch.is_tensor(jx):
-        jx = torch.tensor(jx, dtype=torch.float32)
+        jx = torch.tensor(jx, dtype=torch.float64)
     if not torch.is_tensor(jy):
-        jy = torch.tensor(jy, dtype=torch.float32)
+        jy = torch.tensor(jy, dtype=torch.float64)
     if not torch.is_tensor(jz):
-        jz = torch.tensor(jz, dtype=torch.float32)
+        jz = torch.tensor(jz, dtype=torch.float64)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     
@@ -125,23 +125,23 @@ def compute_lorentz_force(
     """
     # Ensure all inputs are torch tensors
     if not torch.is_tensor(jx):
-        jx = torch.tensor(jx, dtype=torch.float32)
+        jx = torch.tensor(jx, dtype=torch.float64)
     if not torch.is_tensor(jy):
-        jy = torch.tensor(jy, dtype=torch.float32)
+        jy = torch.tensor(jy, dtype=torch.float64)
     if not torch.is_tensor(jz):
-        jz = torch.tensor(jz, dtype=torch.float32)
+        jz = torch.tensor(jz, dtype=torch.float64)
     if not torch.is_tensor(bx):
-        bx = torch.tensor(bx, dtype=torch.float32)
+        bx = torch.tensor(bx, dtype=torch.float64)
     if not torch.is_tensor(by):
-        by = torch.tensor(by, dtype=torch.float32)
+        by = torch.tensor(by, dtype=torch.float64)
     if not torch.is_tensor(bz):
-        bz = torch.tensor(bz, dtype=torch.float32)
+        bz = torch.tensor(bz, dtype=torch.float64)
     if not torch.is_tensor(fx):
-        fx = torch.tensor(fx, dtype=torch.float32)
+        fx = torch.tensor(fx, dtype=torch.float64)
     if not torch.is_tensor(fy):
-        fy = torch.tensor(fy, dtype=torch.float32)
+        fy = torch.tensor(fy, dtype=torch.float64)
     if not torch.is_tensor(fz):
-        fz = torch.tensor(fz, dtype=torch.float32)
+        fz = torch.tensor(fz, dtype=torch.float64)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     

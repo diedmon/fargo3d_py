@@ -105,13 +105,13 @@ def compute_cfl(
     
     # Convert to tensors if needed
     if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float32)
+        density = torch.tensor(density, dtype=torch.float64)
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
 
     # Compute sound speed field
     # FARGO3D has three EOS types:
@@ -122,7 +122,7 @@ def compute_cfl(
     if energy is not None:
         # Locally isothermal or adiabatic - use energy field
         if not torch.is_tensor(energy):
-            energy = torch.tensor(energy, dtype=torch.float32)
+            energy = torch.tensor(energy, dtype=torch.float64)
         if isothermal:
             # Locally isothermal: energy stores cs directly (FARGO3D convention)
             # See cfl.c line 156-157: soundspeed2 = cs[ll]*cs[ll]
@@ -339,17 +339,17 @@ def cfl_condition(
     """
     # Convert to tensors
     if not torch.is_tensor(vx):
-        vx = torch.tensor(vx, dtype=torch.float32)
+        vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
-        vy = torch.tensor(vy, dtype=torch.float32)
+        vy = torch.tensor(vy, dtype=torch.float64)
     if not torch.is_tensor(vz):
-        vz = torch.tensor(vz, dtype=torch.float32)
+        vz = torch.tensor(vz, dtype=torch.float64)
     if not torch.is_tensor(dx):
-        dx = torch.tensor(dx, dtype=torch.float32)
+        dx = torch.tensor(dx, dtype=torch.float64)
     if not torch.is_tensor(dy):
-        dy = torch.tensor(dy, dtype=torch.float32)
+        dy = torch.tensor(dy, dtype=torch.float64)
     if not torch.is_tensor(dz):
-        dz = torch.tensor(dz, dtype=torch.float32)
+        dz = torch.tensor(dz, dtype=torch.float64)
     
     # Create sound speed array
     cs_array = cs * torch.ones_like(vx)
