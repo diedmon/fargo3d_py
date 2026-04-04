@@ -179,9 +179,13 @@ class Simulation:
         # Initialize from parameters
         self._init_from_params()
 
-    def _get_inline_planet_config(self) -> Optional[Dict[str, Any]]:
+    def _get_inline_planet_config(self) -> Optional[Any]:
         config = getattr(self, "_planet_config", None)
-        return config if isinstance(config, dict) else None
+        if isinstance(config, dict):
+            return config
+        if isinstance(config, list) and all(isinstance(item, dict) for item in config):
+            return config
+        return None
 
     def _resolve_planet_config_path(self, config_name: str) -> Optional[str]:
         if not config_name or config_name.upper() == "NONE":
@@ -208,10 +212,6 @@ class Simulation:
         if not HAS_PLANETS or self.planetary_system is not None:
             return
 
-        planet_config = str(self.params.get("PLANETCONFIG", "NONE"))
-        if planet_config.upper() == "NONE":
-            return
-
         inline_config = self._get_inline_planet_config()
         if inline_config is not None:
             self.planetary_system = create_planetary_system_from_config(
@@ -221,6 +221,10 @@ class Simulation:
                 eccentricity=self.params.get("ECCENTRICITY", 0.0),
                 inclination=self.params.get("INCLINATION", 0.0),
             )
+            return
+
+        planet_config = str(self.params.get("PLANETCONFIG", "NONE"))
+        if planet_config.upper() == "NONE":
             return
 
         config_path = self._resolve_planet_config_path(planet_config)
@@ -264,13 +268,20 @@ class Simulation:
         gravitational_constant = self.params.get("G", 1.0)
         star_mass = self.params.get("MSTAR", 1.0)
         indirect_term = bool(self.params.get("INDIRECTTERM", False))
+        subcycling = 5
+        sub_dt = dt / float(subcycling)
 
-        self.planetary_system.advance_rk5(
-            dt,
-            gravitational_constant=gravitational_constant,
-            star_mass=star_mass,
-            indirect_term=indirect_term,
-        )
+        # Match FARGO3D potential.c: advance the system with RK5 subcycling
+        # inside the hydro substep after the potential is refreshed.
+        # p3diso planets do not feel the disk, so AdvanceSystemFromDisk(dt)
+        # would be a no-op for this setup.
+        for _ in range(subcycling):
+            self.planetary_system.advance_rk5(
+                sub_dt,
+                gravitational_constant=gravitational_constant,
+                star_mass=star_mass,
+                indirect_term=indirect_term,
+            )
 
         self.planetary_system.rotate(self.omega_frame * dt)
     
@@ -598,10 +609,6 @@ class Simulation:
                 self.write_outputs(i // ninterm)
                 print(f"Output {i // ninterm} at t = {self.time_info.physical_time:.4f}")
 
-            # Match FARGO3D main.c: advance the planetary system once per
-            # outer hydro step, after the CFL-subcycled gas update is done.
-            self._advance_planetary_system(dt)
-        
         print("Simulation complete!")
     
     def compute_cfl(self) -> float:
@@ -655,9 +662,10 @@ class Simulation:
             self._sources_handler = Sources(self.grid, self.params)
 
         if self.planetary_system is not None:
-            # Match FARGO3D main.c/algogas.c: hold the planet fixed during the
-            # hydro step and only refresh the potential from the current state.
+            # Match FARGO3D potential.c: refresh Pot from the current planetary
+            # state, then advance/rotate the system inside this hydro substep.
             self._update_planetary_potential()
+            self._advance_planetary_system(dt)
 
         for fluid in self.fluids:
             # Call the Sources handler (updates vx_temp, vy_temp, vz_temp)
@@ -734,19 +742,14 @@ class Simulation:
         if self.params.get('STOCKHOLM', False) or self.params.get('DAMPINGZONE', 0) > 0:
             self._apply_stockholm_damping(dt)
 
-        # Fill ghost cells for all directions BEFORE applying boundary conditions
+        # Match FARGO3D FillGhosts(PrimitiveVariables()):
+        # boundaries() handles Y/Z primitive ghosts, while Fill_GhostsX() handles
+        # periodic X wrapping. Avoid generic Y/Z open-copy fills here because
+        # they do not exist in the C path and can overwrite setup-specific ghosts.
         for fluid in self.fluids:
-            # Always fill X ghost cells (periodic)
             if self.grid.nghx > 0:
                 fill_ghost_cells_x(fluid, self.grid)
-            
-            # Always fill Y ghost cells
-            fill_ghost_cells_y(fluid, self.grid)
-            
-            # Fill Z ghost cells
-            fill_ghost_cells_z(fluid, self.grid)
-        
-        # Apply boundary conditions AFTER ghost filling
+
         for fluid in self.fluids:
             apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
 
@@ -755,8 +758,6 @@ class Simulation:
         for fluid in self.fluids:
             if self.grid.nghx > 0:
                 fill_ghost_cells_x(fluid, self.grid)
-            fill_ghost_cells_y(fluid, self.grid)
-            fill_ghost_cells_z(fluid, self.grid)
             apply_boundary_conditions(fluid, self.grid, self.params, self.time_info.physical_time)
             fluid.copy_velocities_to_temp()
 

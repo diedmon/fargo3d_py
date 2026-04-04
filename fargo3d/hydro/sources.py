@@ -824,15 +824,14 @@ def substep2_a(fluid: 'Fluid', grid: 'Grid', dt: float):
     # CRITICAL: X is periodic, Y and Z are NOT periodic
     vx_xp = torch.roll(vx, -1, dims=0)  # X is periodic - roll is OK
     
-    # Y direction - use proper boundary handling
+    # FARGO3D substep2_a.c loops over size_y = Ny+2*NGHY-1 and
+    # size_z = Nz+2*NGHZ-1, so the last Y/Z layers are intentionally left
+    # untouched rather than mirrored from the edge velocity.
     vy_yp = torch.zeros_like(vy)
-    vy_yp[:, :-1, :] = vy[:, 1:, :]   # vy[j+1] for j<ny-1
-    vy_yp[:, -1, :] = vy[:, -1, :]   # At j=ny-1, use same value
+    vy_yp[:, :-1, :] = vy[:, 1:, :]
     
-    # Z direction - use proper boundary handling
     vz_zp = torch.zeros_like(vz)
-    vz_zp[:, :, :-1] = vz[:, :, 1:]   # vz[k+1] for k<nz-1
-    vz_zp[:, :, -1] = vz[:, :, -1]    # At k=nz-1, use same value
+    vz_zp[:, :, :-1] = vz[:, :, 1:]
     
     dvx = vx_xp - vx
     dvy = vy_yp - vy
@@ -843,6 +842,8 @@ def substep2_a(fluid: 'Fluid', grid: 'Grid', dt: float):
     pres_x = torch.where(dvx < 0, CVNR * CVNR * rho * dvx * dvx, torch.zeros_like(vx))
     pres_y = torch.where(dvy < 0, CVNR * CVNR * rho * dvy * dvy, torch.zeros_like(vy))
     pres_z = torch.where(dvz < 0, CVNR * CVNR * rho * dvz * dvz, torch.zeros_like(vz))
+    pres_y[:, -1, :] = 0.0
+    pres_z[:, :, -1] = 0.0
     
     # Store artificial viscosity pressures for substep2_b
     fluid.pres_x = pres_x

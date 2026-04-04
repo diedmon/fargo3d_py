@@ -17,7 +17,7 @@ import sys
 import os
 import numpy as np
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,9 +62,23 @@ def get_p3diso_config() -> Dict[str, Any]:
         'ADIABATIC': False,                     # Use adiabatic equation of state
         'GAMMA': 1.6666666667,                  # Adiabatic index (5/3 for monatomic gas)
         
-        # Planet parameters
-        'PLANETCONFIG': 'SuperEarth',           # Planet name (in-memory)
+        # Planet parameters - List of planet configurations
+        # Each planet is a dictionary with: name, distance, mass, accretion, feels_disk, feels_others
+        # You can add multiple planets to this list
+        'PLANETS': [
+            {
+                'name': 'SuperEarth',
+                'distance': 1.0,       # Orbital distance (semi-major axis)
+                'mass': 1e-5,          # Planet mass (in code units, 1e-5 = 3.3 Earth masses for solar mass star)
+                'accretion': 0.0,      # Accretion rate (0 = no accretion)
+                'feels_disk': False,   # Planet feels disk gravity
+                'feels_others': False, # Planet feels other planets
+                'eccentricity': 0.0,   # Orbital eccentricity
+                'inclination': 0.0,    # Orbital inclination (radians)
+            },
+        ],
         'THICKNESSSMOOTHING': 0.1,              # Smoothing parameter in disk thickness
+        'ROCHELIMIT': 0.3,                       # Roche lobe smoothing radius
         
         # Numerical method parameters
         'DISK': True,
@@ -132,23 +146,144 @@ def get_p3diso_test_config() -> Dict[str, Any]:
     return config
 
 
-def get_planet_config() -> Dict[str, Any]:
+def get_planet_config(name: str = 'SuperEarth') -> Dict[str, Any]:
     """
-    Get the planet configuration as a dictionary.
+    Get a single planet configuration as a dictionary.
     
-    Copied from FARGO3D planets/SuperEarth.cfg
+    Args:
+        name: Planet name (default: 'SuperEarth')
     
     Returns:
         Dictionary with planet parameters
     """
-    return {
-        'name': 'SuperEarth',
-        'distance': 1.0,       # Orbital distance
-        'mass': 0.00001,       # Planet mass (in code units)
-        'accretion': 0.0,      # Accretion rate
-        'feels_disk': False,   # Planet feels disk gravity
-        'feels_others': False, # Planet feels other planets
+    # Predefined planet templates
+    planet_templates = {
+        'SuperEarth': {
+            'name': 'SuperEarth',
+            'distance': 1.0,       # Orbital distance (semi-major axis)
+            'mass': 1e-5,          # Planet mass (in code units, ~3.3 Earth masses)
+            'accretion': 0.0,      # Accretion rate
+            'feels_disk': False,   # Planet feels disk gravity
+            'feels_others': False, # Planet feels other planets
+            'eccentricity': 0.0,   # Orbital eccentricity
+            'inclination': 0.0,    # Orbital inclination (radians)
+        },
+        'Jupiter': {
+            'name': 'Jupiter',
+            'distance': 5.2,       # Orbital distance (AU-like)
+            'mass': 1e-3,          # Jupiter mass (~1000 Earth masses)
+            'accretion': 0.0,
+            'feels_disk': True,
+            'feels_others': True,
+            'eccentricity': 0.0,
+            'inclination': 0.0,
+        },
+        'Earth': {
+            'name': 'Earth',
+            'distance': 1.0,
+            'mass': 3e-6,          # Earth mass
+            'accretion': 0.0,
+            'feels_disk': False,
+            'feels_others': False,
+            'eccentricity': 0.0,
+            'inclination': 0.0,
+        },
+        'Neptune': {
+            'name': 'Neptune',
+            'distance': 30.0,
+            'mass': 5e-5,          # Neptune mass
+            'accretion': 0.0,
+            'feels_disk': False,
+            'feels_others': False,
+            'eccentricity': 0.0,
+            'inclination': 0.0,
+        },
     }
+    
+    return planet_templates.get(name, planet_templates['SuperEarth']).copy()
+
+
+def get_planets_config(planet_names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """
+    Get configuration for multiple planets.
+    
+    Args:
+        planet_names: List of planet names to include (default: ['SuperEarth'])
+    
+    Returns:
+        List of planet configuration dictionaries
+    """
+    if planet_names is None:
+        planet_names = ['SuperEarth']
+    
+    return [get_planet_config(name) for name in planet_names]
+
+
+def create_planet_config(
+    name: str,
+    distance: float,
+    mass: float,
+    accretion: float = 0.0,
+    feels_disk: bool = False,
+    feels_others: bool = False,
+    eccentricity: float = 0.0,
+    inclination: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Create a custom planet configuration.
+    
+    Args:
+        name: Planet name
+        distance: Orbital distance (semi-major axis)
+        mass: Planet mass (in code units)
+        accretion: Accretion rate (0 = no accretion)
+        feels_disk: Whether planet feels disk gravity
+        feels_others: Whether planet feels other planets
+        eccentricity: Orbital eccentricity
+        inclination: Orbital inclination (radians)
+    
+    Returns:
+        Dictionary with planet configuration
+    """
+    return {
+        'name': name,
+        'distance': distance,
+        'mass': mass,
+        'accretion': accretion,
+        'feels_disk': feels_disk,
+        'feels_others': feels_others,
+        'eccentricity': eccentricity,
+        'inclination': inclination,
+    }
+
+
+def get_example_multi_planet_config() -> List[Dict[str, Any]]:
+    """
+    Get an example multi-planet configuration.
+    
+    Returns a configuration with multiple planets for testing.
+    
+    Returns:
+        List of planet configuration dictionaries
+    """
+    return [
+        # Inner super-Earth
+        create_planet_config(
+            name='InnerPlanet',
+            distance=0.7,
+            mass=5e-6,  # ~1.5 Earth masses
+            feels_disk=False,
+            feels_others=True,
+        ),
+        # Outer Jupiter-like planet
+        create_planet_config(
+            name='OuterPlanet',
+            distance=1.5,
+            mass=1e-3,  # Jupiter mass
+            feels_disk=True,
+            feels_others=True,
+        ),
+    ]
 
 
 class HDF5Simulation(Simulation):
@@ -169,18 +304,74 @@ class HDF5Simulation(Simulation):
             config: Configuration dictionary (alternative to param_file)
             *args, **kwargs: Passed to parent Simulation
         """
+        # Store config for later use
+        self._raw_config = config
+        
         # If config is provided, create Parameters from it
         if config is not None and 'params' not in kwargs:
             params = Parameters()
             for key, value in config.items():
-                params.set(key, value)
+                # Skip the PLANETS list - it's handled separately
+                if key != 'PLANETS':
+                    params.set(key, value)
             kwargs['params'] = params
         
         super().__init__(*args, **kwargs)
         self.h5_output_dir = output_dir or self.output_dir
         
-        # Store planet config in memory
-        self._planet_config = get_planet_config()
+        # Store planet configurations from config
+        if config is not None and 'PLANETS' in config:
+            self._planets_config = config['PLANETS']
+        else:
+            # Default to single SuperEarth
+            self._planets_config = [get_planet_config('SuperEarth')]
+
+        # Mirror FARGO3D's active PlanetConfig setup while still allowing the
+        # examples to define planets inline instead of through a .cfg file.
+        self._planet_config = list(self._planets_config)
+        if self._planets_config:
+            planetconfig = str(self.params.get('PLANETCONFIG', 'INLINE'))
+            if planetconfig.upper() == 'NONE':
+                planetconfig = 'INLINE'
+            self.params.set('PLANETCONFIG', planetconfig)
+        
+        # Set NPLANETS parameter
+        self.params.set('NPLANETS', len(self._planets_config))
+    
+    def get_planets_config(self) -> List[Dict[str, Any]]:
+        """
+        Get the list of planet configurations.
+        
+        Returns:
+            List of planet configuration dictionaries
+        """
+        return self._planets_config
+    
+    def get_planet_by_name(self, name: str) -> Optional[Dict[str, Any]]:
+        """
+        Get a planet configuration by name.
+        
+        Args:
+            name: Planet name
+        
+        Returns:
+            Planet configuration dictionary or None if not found
+        """
+        for planet in self._planets_config:
+            if planet.get('name') == name:
+                return planet
+        return None
+    
+    def print_planets_info(self):
+        """Print information about all planets."""
+        print(f"\nPlanets ({len(self._planets_config)} total):")
+        for i, planet in enumerate(self._planets_config):
+            print(f"  {i+1}. {planet.get('name', 'Unknown')}:")
+            print(f"      Distance: {planet.get('distance', 0):.3f}")
+            print(f"      Mass: {planet.get('mass', 0):.2e}")
+            print(f"      Eccentricity: {planet.get('eccentricity', 0):.4f}")
+            print(f"      Feels Disk: {planet.get('feels_disk', False)}")
+            print(f"      Feels Others: {planet.get('feels_others', False)}")
 
     def _write_h5_file(self, output_number: int):
         """
@@ -869,6 +1060,130 @@ def p3diso_quick_test(
     print(f"HDF5 outputs in: {config.get('OUTPUTDIR', 'outputs/p3diso_test')}")
 
 
+def p3diso_multi_planet_test(
+    resume_from: str = None, 
+    output_dir: str = None, 
+    adiabatic: bool = False,
+    planets: List[Dict[str, Any]] = None,
+):
+    """
+    Run a multi-planet test simulation.
+    
+    Args:
+        resume_from: Path to output directory to resume from
+        output_dir: Output directory for HDF5 files
+        adiabatic: If True, use adiabatic equation of state
+        planets: List of planet configurations (default: example 2-planet system)
+    """
+    print("=" * 60)
+    print("FARGO3D Python - Multi-Planet Test")
+    eos_type = "Adiabatic" if adiabatic else "Locally Isothermal"
+    print(f"3D {eos_type} Disk with Multiple Planets")
+    print("Output format: HDF5 files (one per snapshot)")
+    print("=" * 60)
+
+    # Check for h5py
+    if not HAS_HDF5:
+        print("\nERROR: h5py is required for HDF5 output")
+        print("Install with: pip install h5py")
+        return
+
+    # Check for GPU availability
+    try:
+        import torch
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            print(f"\nGPU detected: {torch.cuda.get_device_name(0)}")
+        else:
+            print("\nNo GPU detected, using CPU")
+    except ImportError:
+        use_gpu = False
+        print("\nPyTorch not available, using CPU")
+
+    # Get test configuration
+    config = get_p3diso_test_config()
+    
+    # Set up planets
+    if planets is None:
+        planets = get_example_multi_planet_config()
+    
+    config['PLANETS'] = planets
+    config['SETUP'] = 'p3diso_multiplanet'
+    
+    # Override output directory if specified
+    if output_dir is not None:
+        config['OUTPUTDIR'] = output_dir
+    else:
+        config['OUTPUTDIR'] = 'outputs/p3diso_multiplanet'
+
+    # Create and run HDF5 simulation
+    print("\nInitializing multi-planet simulation...")
+    sim = HDF5Simulation(
+        config=config,
+        setup_name=config.get('SETUP', 'p3diso_multiplanet'),
+        use_gpu=use_gpu,
+        resume_from=resume_from,
+        output_dir=config.get('OUTPUTDIR', 'outputs/p3diso_multiplanet')
+    )
+    sim.coordinate_system = CoordinateSystem.SPHERICAL
+    
+    # Print planet info
+    sim.print_planets_info()
+    
+    # Apply boundary conditions
+    apply_boundary_config(sim)
+
+    sim.init_conditions = lambda: init_p3diso_conditions(sim, adiabatic)
+
+    if resume_from is not None:
+        print(f"\nResuming from: {resume_from}")
+        print(f"  Starting at timestep: {sim.time_info.timestep}")
+        print(f"  Physical time: {sim.time_info.physical_time:.4f}")
+
+    print("\nRunning multi-planet simulation...")
+    print(f"Output directory: {config.get('OUTPUTDIR', 'outputs/p3diso_multiplanet')}")
+    sim.run()
+
+    print("\nMulti-planet simulation complete!")
+    print(f"HDF5 outputs in: {config.get('OUTPUTDIR', 'outputs/p3diso_multiplanet')}")
+
+
+def create_two_planet_system(
+    inner_distance: float = 0.7,
+    inner_mass: float = 5e-6,
+    outer_distance: float = 1.5,
+    outer_mass: float = 1e-3,
+) -> List[Dict[str, Any]]:
+    """
+    Create a simple two-planet system configuration.
+    
+    Args:
+        inner_distance: Distance of inner planet
+        inner_mass: Mass of inner planet
+        outer_distance: Distance of outer planet
+        outer_mass: Mass of outer planet
+    
+    Returns:
+        List of two planet configuration dictionaries
+    """
+    return [
+        create_planet_config(
+            name='InnerPlanet',
+            distance=inner_distance,
+            mass=inner_mass,
+            feels_disk=False,
+            feels_others=True,
+        ),
+        create_planet_config(
+            name='OuterPlanet',
+            distance=outer_distance,
+            mass=outer_mass,
+            feels_disk=True,
+            feels_others=True,
+        ),
+    ]
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -877,6 +1192,11 @@ if __name__ == "__main__":
         "--test",
         action="store_true",
         help="Run a quick test with reduced resolution"
+    )
+    parser.add_argument(
+        "--multi-planet",
+        action="store_true",
+        help="Run a multi-planet test"
     )
     parser.add_argument(
         "--analysis",
@@ -900,11 +1220,19 @@ if __name__ == "__main__":
         action="store_true",
         help="Use adiabatic equation of state instead of locally isothermal"
     )
+    parser.add_argument(
+        "--nplanets",
+        type=int,
+        default=2,
+        help="Number of planets for multi-planet test (default: 2)"
+    )
 
     args = parser.parse_args()
 
     if args.analysis:
         p3diso_analysis(args.output_dir)
+    elif args.multi_planet:
+        p3diso_multi_planet_test(args.resume, args.output_dir, args.adiabatic)
     elif args.test:
         p3diso_quick_test(args.resume, args.output_dir, args.adiabatic)
     else:

@@ -1890,15 +1890,17 @@ def _vanleer_z_a(q, zone_size_z):
     dz_kp1[:, :, :-1] = zone_size_z[:, :, 1:]
     dz_kp1[:, :, -1] = zone_size_z[:, :, -1]
     
-    # Compute differences normalized by zone size
-    dqm = (q - q_km1) / (zone_size_z + 1e-30)
-    dqp = (q_kp1 - q) / (dz_kp1 + 1e-30)
-    
-    # Van Leer limiter: slope = 2*dqm*dqp/(dqm+dqp) if same sign, else 0
-    slope = torch.where(
+    # FARGO3D loops only over k=1..size_z-1 with size_z = nz-1, so the
+    # terminal staggered layer k=nz-1 must stay untouched.
+    valid_k = slice(1, nz - 1)
+
+    dqm = (q[:, :, valid_k] - q_km1[:, :, valid_k]) / (zone_size_z[:, :, valid_k] + 1e-30)
+    dqp = (q_kp1[:, :, valid_k] - q[:, :, valid_k]) / (dz_kp1[:, :, valid_k] + 1e-30)
+
+    slope[:, :, valid_k] = torch.where(
         (dqm * dqp) > 0,
         2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
-        torch.zeros_like(q)
+        torch.zeros_like(dqm)
     )
     
     return slope
@@ -1949,8 +1951,10 @@ def _vanleer_z_b(q, slope, vz, zone_size_z, dt):
     qL = q_km1 + 0.5 * (dz_km1 - vz * dt) * slope_km1  # Left state
     qR = q - 0.5 * (zone_size_z + vz * dt) * slope     # Right state
     
-    # Upwind selection
-    qs = torch.where(vz > 0, qL, qR)
+    # FARGO3D loops only over k=1..size_z-1 with size_z = nz-1, so the
+    # terminal staggered layer k=nz-1 must stay untouched.
+    valid_k = slice(1, nz - 1)
+    qs[:, :, valid_k] = torch.where(vz[:, :, valid_k] > 0, qL[:, :, valid_k], qR[:, :, valid_k])
     
     return qs
 
@@ -2081,15 +2085,17 @@ def _vanleer_y_a(q, zone_size_y):
     dy_jp1[:, :-1, :] = zone_size_y[:, 1:, :]
     dy_jp1[:, -1, :] = zone_size_y[:, -1, :]
     
-    # Compute differences normalized by zone size
-    dqm = (q - q_jm1) / (zone_size_y + 1e-30)
-    dqp = (q_jp1 - q) / (dy_jp1 + 1e-30)
-    
-    # Van Leer limiter
-    slope = torch.where(
+    # FARGO3D loops only over j=1..size_y-1 with size_y = ny-1, so the
+    # terminal staggered layer j=ny-1 must stay untouched.
+    valid_j = slice(1, ny - 1)
+
+    dqm = (q[:, valid_j, :] - q_jm1[:, valid_j, :]) / (zone_size_y[:, valid_j, :] + 1e-30)
+    dqp = (q_jp1[:, valid_j, :] - q[:, valid_j, :]) / (dy_jp1[:, valid_j, :] + 1e-30)
+
+    slope[:, valid_j, :] = torch.where(
         (dqm * dqp) > 0,
         2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
-        torch.zeros_like(q)
+        torch.zeros_like(dqm)
     )
     
     return slope
@@ -2126,8 +2132,10 @@ def _vanleer_y_b(q, slope, vy, zone_size_y, dt):
     qL = q_jm1 + 0.5 * (dy_jm1 - vy * dt) * slope_jm1  # Left state
     qR = q - 0.5 * (zone_size_y + vy * dt) * slope     # Right state
     
-    # FARGO3D VanLeerY_b.c starts at j=1, so the first interface layer stays untouched.
-    qs[:, 1:, :] = torch.where(vy[:, 1:, :] > 0, qL[:, 1:, :], qR[:, 1:, :])
+    # FARGO3D loops only over j=1..size_y-1 with size_y = ny-1, so both the
+    # first and terminal interface layers stay untouched.
+    valid_j = slice(1, ny - 1)
+    qs[:, valid_j, :] = torch.where(vy[:, valid_j, :] > 0, qL[:, valid_j, :], qR[:, valid_j, :])
     
     return qs
 

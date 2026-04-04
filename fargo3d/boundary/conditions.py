@@ -323,14 +323,18 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     # ========================================
     
     # Y boundaries for VZ
-    if vz_inner_bc == 'symmetric' or vz_inner_bc == 'open':
+    if vz_inner_bc == 'symmetric':
+        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'reflecting':
         apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'antisymmetric':
         apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
 
-    if vz_outer_bc == 'symmetric' or vz_outer_bc == 'open':
+    if vz_outer_bc == 'symmetric':
+        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     elif vz_outer_bc == 'reflecting':
         apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
@@ -1731,8 +1735,7 @@ def apply_symmetric_z(
     Apply symmetric boundary conditions in Z direction for centered fields.
     FULLY VECTORIZED for GPU!
 
-    Pattern: |a|a| for centered fields (like Density)
-    This means ghost cells get the same value as the boundary active cell.
+    Mirror centered values layer-by-layer across the boundary face.
     """
     nx, ny, nz = field.shape
     nghz = getattr(grid, 'nghz', nghost)
@@ -1743,42 +1746,48 @@ def apply_symmetric_z(
         # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
             if lower:
-                # Ghost cells get the same value as the first active cell (k=nghz)
-                source = field[:, :, nghz:nghz+1]  # [nx, ny, 1]
-                field[:, :, :nghz] = source.expand(nx, ny, nghz)
+                k_indices = torch.arange(nghz, device=field.device)
+                src_indices = 2 * nghz - 1 - k_indices
+                field[:, :, :nghz] = field[:, :, src_indices]
             else:
                 k_start = nghz + grid_nz
-                # Ghost cells get the same value as the last active cell (k=k_start-1)
-                source = field[:, :, k_start-1:k_start]  # [nx, ny, 1]
-                field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
+                k_indices = torch.arange(k_start, nz, device=field.device)
+                src_indices = 2 * (k_start - 1) - k_indices + 1
+                src_indices = torch.clamp(src_indices, 0, nz - 1)
+                field[:, :, k_start:nz] = field[:, :, src_indices]
         else:
             if lower:
-                source = field[:, :, nghost:nghost+1]
-                field[:, :, :nghost] = source.expand(nx, ny, nghost)
+                k_indices = torch.arange(nghost, device=field.device)
+                src_indices = 2 * nghost - 1 - k_indices
+                field[:, :, :nghost] = field[:, :, src_indices]
             else:
-                source = field[:, :, nz - nghost - 1:nz - nghost]
-                field[:, :, nz - nghost:nz] = source.expand(nx, ny, nghost)
+                k_start = nz - nghost
+                k_indices = torch.arange(k_start, nz, device=field.device)
+                src_indices = 2 * (k_start - 1) - k_indices + 1
+                src_indices = torch.clamp(src_indices, 0, nz - 1)
+                field[:, :, k_start:nz] = field[:, :, src_indices]
     else:
         # CPU implementation
         if has_ghost_cells:
             if lower:
-                source = field[:, :, nghz]
                 for k in range(nghz):
-                    field[:, :, k] = source
+                    k_src = 2 * nghz - 1 - k
+                    field[:, :, k] = field[:, :, k_src]
             else:
                 k_start = nghz + grid_nz
-                source = field[:, :, k_start - 1]
                 for k in range(k_start, nz):
-                    field[:, :, k] = source
+                    k_src = 2 * (k_start - 1) - k + 1
+                    field[:, :, k] = field[:, :, k_src]
         else:
             if lower:
-                source = field[:, :, nghost]
                 for k in range(nghost):
-                    field[:, :, k] = source
+                    k_src = 2 * nghost - 1 - k
+                    field[:, :, k] = field[:, :, k_src]
             else:
-                source = field[:, :, nz - nghost - 1]
-                for k in range(nz - nghost, nz):
-                    field[:, :, k] = source
+                k_start = nz - nghost
+                for k in range(k_start, nz):
+                    k_src = 2 * (k_start - 1) - k + 1
+                    field[:, :, k] = field[:, :, k_src]
 
 
 def apply_open_boundary_gpu(field, nghost, nx, ny, nz, inner):

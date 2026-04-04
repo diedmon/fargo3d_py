@@ -8,7 +8,7 @@ orbital evolution, and planet-disk interactions.
 """
 
 import numpy as np
-from typing import List, Optional, TYPE_CHECKING, Dict, Any
+from typing import List, Optional, TYPE_CHECKING, Dict, Any, Union
 from dataclasses import dataclass
 
 if TYPE_CHECKING:
@@ -387,7 +387,7 @@ def create_planetary_system(
 
 
 def create_planetary_system_from_config(
-    config: Dict[str, Any],
+    config: Union[Dict[str, Any], List[Dict[str, Any]]],
     gravitational_constant: float = 1.0,
     star_mass: float = 1.0,
     eccentricity: float = 0.0,
@@ -395,16 +395,18 @@ def create_planetary_system_from_config(
 ) -> PlanetarySystem:
     """Create a planetary system from the in-memory config used by the examples."""
     system = PlanetarySystem()
-    system.add_planet_from_orbit(
-        name=config.get("name", "planet"),
-        distance=config.get("distance", 1.0),
-        mass=config.get("mass", 0.0),
-        accretion_rate=config.get("accretion", 0.0),
-        feel_disk=config.get("feels_disk", True),
-        feel_others=config.get("feels_others", True),
-        eccentricity=eccentricity,
-        inclination=inclination,
-        gravitational_constant=gravitational_constant,
-        star_mass=star_mass,
-    )
+    configs = config if isinstance(config, list) else [config]
+    for planet_config in configs:
+        system.add_planet_from_orbit(
+            name=planet_config.get("name", "planet"),
+            distance=planet_config.get("distance", 1.0),
+            mass=planet_config.get("mass", 0.0),
+            accretion_rate=planet_config.get("accretion", 0.0),
+            feel_disk=planet_config.get("feels_disk", True),
+            feel_others=planet_config.get("feels_others", True),
+            eccentricity=eccentricity,
+            inclination=inclination,
+            gravitational_constant=gravitational_constant,
+            star_mass=star_mass,
+        )
     return system
