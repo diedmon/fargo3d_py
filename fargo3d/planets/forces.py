@@ -34,6 +34,7 @@ def compute_disk_planet_forces(
     grid: 'Grid',
     planetary_system: 'PlanetarySystem',
     exclude_hill: bool = True,
+    params=None,
 ):
     """
     Compute forces between disk and planets.
@@ -48,11 +49,19 @@ def compute_disk_planet_forces(
         grid: Grid object
         planetary_system: PlanetarySystem object
         exclude_hill: Whether to exclude Hill sphere from force calculation
+        params: Optional parameter set for smoothing/G/radius settings
     """
     # Convert density to tensor
     density = ensure_tensor(fluid.density.data)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
+    gravitational_constant = 1.0 if params is None else params.get("G", 1.0)
+    aspect_ratio = 0.05 if params is None else params.get("ASPECTRATIO", 0.05)
+    flaring_index = 0.0 if params is None else params.get("FLARINGINDEX", 0.0)
+    thickness_smoothing = 0.0 if params is None else params.get("THICKNESSSMOOTHING", 0.0)
+    roche_smoothing = 0.0 if params is None else params.get("ROCHESMOOTHING", 0.0)
+    reference_radius = 1.0 if params is None else params.get("R0", 1.0)
+    star_mass = 1.0 if params is None else params.get("MSTAR", 1.0)
     
     for planet in planetary_system.planets:
         if not planet.feel_disk:
@@ -66,13 +75,51 @@ def compute_disk_planet_forces(
         
         # Hill radius
         hill_radius = rp * (planet.mass / 3.0) ** (1.0/3.0)
+        if roche_smoothing != 0.0:
+            smoothing = hill_radius * roche_smoothing
+        else:
+            planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
+            smoothing = (
+                aspect_ratio
+                * (planet_distance / reference_radius) ** flaring_index
+                * planet_distance
+                * thickness_smoothing
+            )
         
         if HAS_TORCH and isinstance(density, torch.Tensor):
             fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer = \
-                _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, exclude_hill, nx, ny, nz)
+                _compute_forces_torch(
+                    density,
+                    grid,
+                    xp,
+                    yp,
+                    zp,
+                    rp,
+                    hill_radius,
+                    smoothing,
+                    gravitational_constant,
+                    exclude_hill,
+                    nx,
+                    ny,
+                    nz,
+                )
         else:
             fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer = \
-                _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, exclude_hill, nx, ny, nz)
+                _compute_forces_numpy(
+                    density,
+                    grid,
+                    xp,
+                    yp,
+                    zp,
+                    rp,
+                    hill_radius,
+                    smoothing,
+                    gravitational_constant,
+                    exclude_hill,
+                    nx,
+                    ny,
+                    nz,
+                )
         
         # Store forces (for torque calculation)
         planet.fx_inner = fx_inner
@@ -83,7 +130,7 @@ def compute_disk_planet_forces(
         planet.fz_outer = fz_outer
 
 
-def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, exclude_hill, nx, ny, nz):
+def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
     """
     PyTorch/GPU implementation of force computation.
     """
@@ -123,30 +170,40 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, exclude_hi
     dz = zmed - zp
     r3d = torch.sqrt(dx*dx + dy*dy + dz*dz)
     
-    # Distance from star (radial)
-    rc = torch.sqrt(xmed*xmed + ymed*ymed)
-    
     # Mass in each cell
     dm = density * volumes
     
-    # Force contribution: dm * dx / r^3
-    r3 = r3d * r3d * r3d
-    r3 = torch.where(r3 > 0, r3, torch.ones_like(r3))  # Avoid division by zero
-    
-    fx_cell = dm * dx / r3
-    fy_cell = dm * dy / r3
-    fz_cell = dm * dz / r3
-    
-    # Mask for Hill sphere exclusion
+    dist2 = dx * dx + dy * dy + dz * dz
+    softened_dist2 = dist2 + smoothing * smoothing
+    softened_dist = torch.sqrt(softened_dist2)
+    inv_dist3 = gravitational_constant * dm / (softened_dist2 * softened_dist + 1e-30)
+
+    fx_cell = dx * inv_dist3
+    fy_cell = dy * inv_dist3
+    fz_cell = dz * inv_dist3
+
+    hill_cut = torch.ones_like(fx_cell)
     if exclude_hill:
-        mask = r3d >= hill_radius
-        fx_cell = torch.where(mask, fx_cell, torch.zeros_like(fx_cell))
-        fy_cell = torch.where(mask, fy_cell, torch.zeros_like(fy_cell))
-        fz_cell = torch.where(mask, fz_cell, torch.zeros_like(fz_cell))
-    
-    # Separate inner and outer disk contributions
-    inner_mask = rc < rp
-    outer_mask = rc >= rp
+        ratio = r3d / (hill_radius + 1e-30)
+        hill_cut = torch.where(
+            ratio < 0.5,
+            torch.zeros_like(hill_cut),
+            torch.where(
+                ratio > 1.0,
+                torch.ones_like(hill_cut),
+                torch.sin((ratio - 0.5) * np.pi) ** 2,
+            ),
+        )
+
+    y_faces = grid.ymin
+    nghy = getattr(grid, "nghy", 0)
+    outer_face = y_faces[nghy + ny]
+    inner_face = y_faces[nghy]
+    planet_distance = np.sqrt(xp * xp + yp * yp + zp * zp)
+    index = int(((planet_distance - inner_face) / (outer_face - inner_face + 1e-30)) * ny) + nghy
+    j_index = torch.arange(ny, device=device).view(1, ny, 1) + nghy
+    inner_mask = j_index < index
+    outer_mask = ~inner_mask
     
     fx_inner = torch.sum(torch.where(inner_mask, fx_cell, torch.zeros_like(fx_cell)))
     fy_inner = torch.sum(torch.where(inner_mask, fy_cell, torch.zeros_like(fy_cell)))
@@ -155,11 +212,19 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, exclude_hi
     fx_outer = torch.sum(torch.where(outer_mask, fx_cell, torch.zeros_like(fx_cell)))
     fy_outer = torch.sum(torch.where(outer_mask, fy_cell, torch.zeros_like(fy_cell)))
     fz_outer = torch.sum(torch.where(outer_mask, fz_cell, torch.zeros_like(fz_cell)))
+
+    if exclude_hill:
+        fx_inner = torch.sum(torch.where(inner_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fy_inner = torch.sum(torch.where(inner_mask, fy_cell * hill_cut, torch.zeros_like(fy_cell)))
+        fz_inner = torch.sum(torch.where(inner_mask, fz_cell * hill_cut, torch.zeros_like(fz_cell)))
+        fx_outer = torch.sum(torch.where(outer_mask, fx_cell * hill_cut, torch.zeros_like(fx_cell)))
+        fy_outer = torch.sum(torch.where(outer_mask, fy_cell * hill_cut, torch.zeros_like(fy_cell)))
+        fz_outer = torch.sum(torch.where(outer_mask, fz_cell * hill_cut, torch.zeros_like(fz_cell)))
     
     return fx_inner.item(), fy_inner.item(), fz_inner.item(), fx_outer.item(), fy_outer.item(), fz_outer.item()
 
 
-def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, exclude_hill, nx, ny, nz):
+def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, exclude_hill, nx, ny, nz):
     """
     NumPy implementation of force computation.
     """
@@ -169,6 +234,18 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, exclude_hi
     fx_outer = 0.0
     fy_outer = 0.0
     fz_outer = 0.0
+    fxhi_inner = 0.0
+    fyhi_inner = 0.0
+    fzhi_inner = 0.0
+    fxhi_outer = 0.0
+    fyhi_outer = 0.0
+    fzhi_outer = 0.0
+
+    nghy = getattr(grid, "nghy", 0)
+    inner_face = grid.ymin[nghy]
+    outer_face = grid.ymin[nghy + ny]
+    planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
+    index = int(((planet_distance - inner_face) / (outer_face - inner_face + 1e-30)) * ny) + nghy
     
     for i in range(nx):
         for j in range(ny):
@@ -181,11 +258,7 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, exclude_hi
                 dy = yc - yp
                 dz = zc - zp
                 r = np.sqrt(dx**2 + dy**2 + dz**2)
-                
-                # Skip if inside Hill sphere
-                if exclude_hill and r < hill_radius:
-                    continue
-                
+
                 # Cell volume
                 dV = grid.get_volume(i, j, k)
                 
@@ -194,25 +267,43 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, exclude_hi
                 
                 # Force contribution
                 if r > 0:
-                    # Distance from star
-                    rc = np.sqrt(xc**2 + yc**2)
-                    
-                    # Force
-                    force = dm / (r**3)
-                    fx = force * dx
-                    fy = force * dy
-                    fz = force * dz
-                    
-                    # Separate inner and outer disk contributions
-                    if rc < rp:
+                    dist2 = dx**2 + dy**2 + dz**2
+                    planet_distance = np.sqrt(dist2)
+                    hill_cut = 1.0
+                    if exclude_hill:
+                        ratio = planet_distance / (hill_radius + 1e-30)
+                        if ratio < 0.5:
+                            hill_cut = 0.0
+                        elif ratio > 1.0:
+                            hill_cut = 1.0
+                        else:
+                            hill_cut = np.sin((ratio - 0.5) * np.pi) ** 2
+
+                    dist2 += smoothing * smoothing
+                    distance = np.sqrt(dist2)
+                    inv_dist3 = gravitational_constant * dm / (dist2 * distance)
+                    fx = dx * inv_dist3
+                    fy = dy * inv_dist3
+                    fz = dz * inv_dist3
+
+                    if (j + nghy) < index:
                         fx_inner += fx
                         fy_inner += fy
                         fz_inner += fz
+                        fxhi_inner += fx * hill_cut
+                        fyhi_inner += fy * hill_cut
+                        fzhi_inner += fz * hill_cut
                     else:
                         fx_outer += fx
                         fy_outer += fy
                         fz_outer += fz
-    
+                        fxhi_outer += fx * hill_cut
+                        fyhi_outer += fy * hill_cut
+                        fzhi_outer += fz * hill_cut
+
+    if exclude_hill:
+        return fxhi_inner, fyhi_inner, fzhi_inner, fxhi_outer, fyhi_outer, fzhi_outer
+
     return fx_inner, fy_inner, fz_inner, fx_outer, fy_outer, fz_outer
 
 

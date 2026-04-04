@@ -151,6 +151,8 @@ def monitor_torque(
     planet_x: float,
     planet_y: float,
     planet_mass: float,
+    planet_z: float = 0.0,
+    params=None,
 ) -> float:
     """
     Monitor torque on planet from disk.
@@ -162,32 +164,48 @@ def monitor_torque(
         grid: Grid object
         planet_x: Planet X position
         planet_y: Planet Y position
-        planet_mass: Planet mass
+        planet_mass: Planet mass (unused, kept for compatibility)
+        planet_z: Planet Z position
+        params: Optional parameter set for smoothing/G settings
     
     Returns:
         Total torque
     """
     density = fluid.density.numpy()
-    
+
+    gravitational_constant = 1.0 if params is None else params.get("G", 1.0)
+    aspect_ratio = 0.05 if params is None else params.get("ASPECTRATIO", 0.05)
+    flaring_index = 0.0 if params is None else params.get("FLARINGINDEX", 0.0)
+    thickness_smoothing = 0.0 if params is None else params.get("THICKNESSSMOOTHING", 0.0)
+    reference_radius = 1.0 if params is None else params.get("R0", 1.0)
+    rplanet = np.sqrt(planet_x**2 + planet_y**2 + planet_z**2)
+    rsmoothing = (
+        aspect_ratio
+        * thickness_smoothing
+        * (rplanet / (reference_radius + 1e-30)) ** flaring_index
+        * rplanet
+    )
+    rsm2 = rsmoothing * rsmoothing
+
     total_torque = 0.0
-    
+
     for i in range(grid.nx):
         for j in range(grid.ny):
             for k in range(grid.nz):
-                # Get cell position
                 x, y, z = grid.get_cell_position(i, j, k)
-                
-                # Distance to planet
+
                 dx = x - planet_x
                 dy = y - planet_y
-                r = np.sqrt(dx**2 + dy**2)
-                
-                if r > 0:
-                    # Torque contribution
-                    dV = grid.get_volume(i, j, k)
-                    torque = planet_mass * density[i, j, k] * dV / (r**3)
-                    total_torque += torque
-    
+                dz = z - planet_z
+                dV = grid.get_volume(i, j, k)
+                cellmass = density[i, j, k] * dV
+                dist2 = dx**2 + dy**2 + dz**2 + rsm2
+                distance = np.sqrt(dist2)
+                inv_dist3 = gravitational_constant * cellmass / (dist2 * distance + 1e-30)
+                fxi = dx * inv_dist3
+                fyi = dy * inv_dist3
+                total_torque += planet_x * fyi - planet_y * fxi
+
     return total_torque
 
 
