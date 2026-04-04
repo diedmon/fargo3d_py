@@ -163,7 +163,7 @@ def _vanleer_slope_y_vectorized(fields, zone_size_y):
     
     slopes = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(fields)
     )
     
@@ -380,7 +380,7 @@ def _vanleer_slope_z_vectorized(fields, zone_size_z):
     
     slopes = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(fields)
     )
     

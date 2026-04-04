@@ -742,7 +742,7 @@ def _advect_vanleer_gpu(field, velocity, zone_size, dt, dim=0, periodic=True):
     # Van Leer limiter: slope = 2 * dqm * dqp / (dqm + dqp) if same sign, else 0
     slope = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(field)
     )
 
@@ -1059,7 +1059,7 @@ def _advect_vanleer_gpu_conservative(field, velocity, zone_size, surface_area, c
     # Van Leer limiter
     slope = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(field)
     )
 
@@ -1309,7 +1309,7 @@ def _vanleer_slope(q, dx, dim=0):
     # Van Leer limiter
     slope = torch.where(
         (dq_left * dq_right) > 0,
-        2.0 * dq_left * dq_right / (torch.abs(dq_left) + torch.abs(dq_right) + 1e-30),
+        2.0 * dq_left * dq_right / (dq_left + dq_right + 1e-30),
         torch.zeros_like(q)
     )
     
@@ -1349,7 +1349,7 @@ def _update_density_x_fargo3d(rho, vx, surf_x, vol, dt):
     # Van Leer limiter
     slope = torch.where(
         (dq_left * dq_right) > 0,
-        2.0 * dq_left * dq_right / (torch.abs(dq_left) + torch.abs(dq_right) + 1e-30),
+        2.0 * dq_left * dq_right / (dq_left + dq_right + 1e-30),
         torch.zeros_like(rho)
     )
     
@@ -1414,7 +1414,7 @@ def _update_density_y_fargo3d(rho, vy, surf_y, vol, dt):
     
     slope = torch.where(
         (dq_left * dq_right) > 0,
-        2.0 * dq_left * dq_right / (torch.abs(dq_left) + torch.abs(dq_right) + 1e-30),
+        2.0 * dq_left * dq_right / (dq_left + dq_right + 1e-30),
         torch.zeros_like(rho)
     )
     
@@ -1482,7 +1482,7 @@ def _update_density_z_fargo3d(rho, vz, surf_z, vol, dt):
     
     slope = torch.where(
         (dq_left * dq_right) > 0,
-        2.0 * dq_left * dq_right / (torch.abs(dq_left) + torch.abs(dq_right) + 1e-30),
+        2.0 * dq_left * dq_right / (dq_left + dq_right + 1e-30),
         torch.zeros_like(rho)
     )
     
@@ -1794,7 +1794,7 @@ def _advect_vanleer_z_full(field, vz, zone_size_z, dt):
     
     slope = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(field)
     )
     
@@ -1899,7 +1899,7 @@ def _vanleer_z_a(q, zone_size_z):
 
     slope[:, :, valid_k] = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(dqm)
     )
     
@@ -2094,7 +2094,7 @@ def _vanleer_y_a(q, zone_size_y):
 
     slope[:, valid_j, :] = torch.where(
         (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
         torch.zeros_like(dqm)
     )
     

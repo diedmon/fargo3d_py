@@ -195,7 +195,7 @@ class PreallocatedTransport:
         # Use where to compute slopes (reuse slope buffer)
         torch.where(
             product > 0,
-            2.0 * product / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+            2.0 * product / (dqm + dqp + 1e-30),
             torch.zeros_like(fields),
             out=buf.buf_batched_slope
         )
@@ -314,7 +314,7 @@ class PreallocatedTransport:
         
         torch.where(
             product > 0,
-            2.0 * product / (torch.abs(dqm) + torch.abs(dqp) + 1e-30),
+            2.0 * product / (dqm + dqp + 1e-30),
             torch.zeros_like(fields),
             out=buf.buf_batched_slope
         )

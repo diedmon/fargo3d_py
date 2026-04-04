@@ -113,7 +113,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         'XMAX': 3.141592653589793,              # Azimuthal maximum (pi)
         
         # Output control parameters
-        'NTOT': 101,                          # Total number of time steps
+        'NTOT': 10001,                          # Total number of time steps
         'NINTERM': 10,                          # Time steps between outputs
         'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
         'OUTPUTDIR': 'outputs/p3diso',

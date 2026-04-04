@@ -520,14 +520,25 @@ def substep1_y(
         rho_ym = density_full[:, :-2, k_slice]
         dy_cur = dy_full[:, 1:-1, :]
         dy_prev = dy_full[:, :-2, :]
-        dt_over_rhom = 2.0 * dt / (rho_cur * dy_cur + rho_ym * dy_prev + 1e-30)
+        
+        # FARGO3D line 147: dtOVERrhom = 2.0*dt/(rho[j]*dy[j]+rho[j-1]*dy[j-1])*(ymed[j]-ymed[j-1])
+        dymed = ymed_full[:, 1:-1, :] - ymed_full[:, :-2, :]  # (1, 84, 1)
+        dt_over_rhom = 2.0 * dt / (rho_cur * dy_cur + rho_ym * dy_prev + 1e-30) * dymed
 
+        # STEP 1: Pressure gradient (FARGO3D line 150)
+        if pressure_full is not None:
+            vy_temp_full[:, j_slice, k_slice] -= dt_over_rhom * (
+                pressure_full[:, j_slice, k_slice] - pressure_full[:, :-2, k_slice]
+            ) / dymed  # cancel dymed from dt_over_rhom
+
+        # STEP 2: Geometric terms (FARGO3D lines 213-217)
         vphi = 0.25 * (
             vx_full[:, j_slice, k_slice]
             + vx_xp[:, j_slice, k_slice]
             + vx_full[:, :-2, k_slice]
             + vx_xp[:, :-2, k_slice]
         )
+        # FARGO3D line 215: vphi += ymin(j)*sin(zmed(k))*OMEGAFRAME
         vphi = vphi + ymin_full[:, 1:-2, :] * torch.sin(zmed_full[:, :, 1:-1]) * omega_frame
 
         vzz = 0.25 * (
@@ -536,20 +547,16 @@ def substep1_y(
             + vz_full[:, :-2, k_slice]
             + vz_full[:, :-2, 2:]
         )
+        # FARGO3D line 217: vy_temp[ll] += (vphi*vphi + vzz*vzz)/ymin(j)*dt
         vy_temp_full[:, j_slice, k_slice] += dt * (
             vphi * vphi + vzz * vzz
         ) / ymin_full[:, 1:-2, :]
 
-        if pressure_full is not None:
-            vy_temp_full[:, j_slice, k_slice] -= dt_over_rhom * (
-                pressure_full[:, j_slice, k_slice] - pressure_full[:, :-2, k_slice]
-            )
-
+        # STEP 3: Potential gradient (FARGO3D line 243)
         if potential_full is not None:
-            dy_med = ymed_full[:, 1:-1, :] - ymed_full[:, :-2, :]
             vy_temp_full[:, j_slice, k_slice] -= dt * (
                 potential_full[:, j_slice, k_slice] - potential_full[:, :-2, k_slice]
-            ) / dy_med
+            ) / (dymed + 1e-30)
 
         return
 
@@ -692,6 +699,13 @@ def substep1_z(
             rho_cur * dz_cur + rho_zm * dz_prev + 1e-30
         )
 
+        # STEP 1: Pressure gradient (FARGO3D line 150) - BEFORE geometric terms!
+        if pressure_full is not None:
+            vz_temp_full[:, j_slice, k_slice] -= dt_over_rhom * (
+                pressure_full[:, j_slice, k_slice] - pressure_full[:, j_slice, :-2]
+            ) / (ymed_cur * dz_med)
+
+        # STEP 2: Geometric terms (FARGO3D lines 194-206)
         vphi = 0.25 * (
             vx_full[:, j_slice, k_slice]
             + vx_xp[:, j_slice, k_slice]
@@ -701,11 +715,6 @@ def substep1_z(
         zmin_cur = zmin_full[:, :, 1:-2]
         vphi = vphi + ymed_cur * torch.sin(zmin_cur) * omega_frame
 
-        if pressure_full is not None:
-            vz_temp_full[:, j_slice, k_slice] -= dt_over_rhom * (
-                pressure_full[:, j_slice, k_slice] - pressure_full[:, j_slice, :-2]
-            ) / (ymed_cur * dz_med)
-
         sin_zmin = torch.sin(zmin_cur)
         cos_zmin = torch.cos(zmin_cur)
         sin_zmin_safe = torch.where(torch.abs(sin_zmin) > 1e-12, sin_zmin, torch.full_like(sin_zmin, 1e-12))
@@ -713,6 +722,7 @@ def substep1_z(
             sin_zmin_safe * ymed_cur
         )
 
+        # STEP 3: Potential gradient (FARGO3D line 243)
         if potential_full is not None:
             vz_temp_full[:, j_slice, k_slice] -= dt * (
                 potential_full[:, j_slice, k_slice] - potential_full[:, j_slice, :-2]
