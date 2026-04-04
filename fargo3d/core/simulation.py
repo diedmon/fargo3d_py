@@ -496,6 +496,8 @@ class Simulation:
                     # Ensure step_dt is still positive after adjustment
                     step_dt = max(step_dt, MIN_DT)
 
+                self._cache_planet_force_density()
+
 # Sources step
                 self.sources(step_dt)
                 
@@ -549,6 +551,8 @@ class Simulation:
                 if inner_iterations > 10000:
                     print(f"WARNING: CFL loop exceeded 10000 iterations, forcing advance")
                     break
+
+            self._post_outer_step(i, ninterm)
             
             # Write outputs at intervals
             if i % ninterm == 0:
@@ -782,6 +786,44 @@ class Simulation:
                         total_L += L_cell
         
         return total_L
+
+    def _post_outer_step(self, step_index: int, ninterm: int):
+        """
+        Setup-specific end-of-step output hook.
+
+        FARGO3D uses this stage for sidecar files such as bigplanet*.dat after
+        the outer hydro step completes. The base simulation does nothing.
+        """
+        return None
+
+    def _cache_planet_force_density(self):
+        """
+        Cache FARGO3D's Total_Density state for planet force sidecar outputs.
+
+        In the C code, ComputeForce() reads the global Total_Density field,
+        which is refreshed at the start of each inner hydro substep and then
+        reused later when tqwk/bigplanet files are written. For parity we keep
+        a snapshot of that pre-source density state instead of recomputing from
+        the already-updated fluid density at output time.
+        """
+        if self.planetary_system is None or self.planetary_system.n_planets == 0:
+            self._planet_force_density = None
+            return
+        if not self.fluids:
+            self._planet_force_density = None
+            return
+
+        density = self.fluids[0].density.data
+        if HAS_TORCH and isinstance(density, torch.Tensor):
+            total_density = density.clone()
+            for fluid in self.fluids[1:]:
+                total_density = total_density + fluid.density.data
+        else:
+            total_density = np.array(density, copy=True)
+            for fluid in self.fluids[1:]:
+                total_density = total_density + fluid.density.data
+
+        self._planet_force_density = total_density
     
     def write_outputs(self, output_number: int):
         """

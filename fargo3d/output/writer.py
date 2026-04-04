@@ -411,9 +411,12 @@ def write_planet_file(
         filename = os.path.join(output_dir, f"planet{planet_index}.dat")
 
     with open(filename, 'a') as f:
-        f.write(f"{time_step}\t{x:.18e}\t{y:.18e}\t{z:.18e}\t")
-        f.write(f"{vx:.18e}\t{vy:.18e}\t{vz:.18e}\t")
-        f.write(f"{mass:.18e}\t{physical_time:.18e}\t{omega_frame:.18e}\n")
+        f.write(
+            f"{time_step}\t"
+            f"{x:#.18g}\t{y:#.18g}\t{z:#.18g}\t"
+            f"{vx:#.18g}\t{vy:#.18g}\t{vz:#.18g}\t"
+            f"{mass:#.18g}\t{physical_time:#.18g}\t{omega_frame:#.18g}\n"
+        )
 
 
 def write_torque_file(
@@ -452,11 +455,43 @@ def write_torque_file(
     filename = os.path.join(output_dir, f"tqwk{planet_index}.dat")
 
     with open(filename, 'a') as f:
-        f.write(f"{time_step}\t{torque_inner:.18e}\t{torque_outer:.18e}\t")
-        f.write(f"{torque_ex_inner:.18e}\t{torque_ex_outer:.18e}\t")
-        f.write(f"{work_inner:.18e}\t{work_outer:.18e}\t")
-        f.write(f"{work_ex_inner:.18e}\t{work_ex_outer:.18e}\t")
-        f.write(f"{physical_time:.18e}\n")
+        f.write(
+            f"{time_step}\t"
+            f"{torque_inner:.18g}\t{torque_outer:.18g}\t"
+            f"{torque_ex_inner:.18g}\t{torque_ex_outer:.18g}\t"
+            f"{work_inner:.18g}\t{work_outer:.18g}\t"
+            f"{work_ex_inner:.18g}\t{work_ex_outer:.18g}\t"
+            f"{physical_time:.18g}\n"
+        )
+
+
+def write_orbit_file(
+    output_dir: str,
+    planet_index: int,
+    physical_time: float,
+    eccentricity: float,
+    semi_major_axis: float,
+    mean_anomaly: float,
+    true_anomaly: float,
+    argument_of_periapsis: float,
+    x_axis_rotation_angle: float,
+    inclination: float,
+    ascending_node: float,
+    perihelion_phi: float,
+):
+    """
+    Write orbital elements to orbitN.dat.
+
+    Translated from planets.c - FindOrbitalElements.
+    """
+    filename = os.path.join(output_dir, f"orbit{planet_index}.dat")
+    with open(filename, 'a') as f:
+        f.write(
+            f"{physical_time:.12g}\t{eccentricity:.12g}\t{semi_major_axis:.12g}\t"
+            f"{mean_anomaly:.12g}\t{true_anomaly:.12g}\t{argument_of_periapsis:.12g}\t"
+            f"{x_axis_rotation_angle:.12g}\t{inclination:.12g}\t{ascending_node:.12g}\t"
+            f"{perihelion_phi:.12g}\n"
+        )
 
 
 def write_vtk_merged(

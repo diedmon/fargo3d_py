@@ -43,6 +43,19 @@ class Planet:
     fz_ex_outer: float = 0.0
 
 
+@dataclass
+class OrbitalElements:
+    """Orbital elements written by FARGO3D's FindOrbitalElements()."""
+    e: float
+    a: float
+    M: float
+    ta: float
+    per: float
+    i: float
+    an: float
+    perihelion_phi: float
+
+
 class PlanetarySystem:
     """
     Planetary system class.
@@ -383,6 +396,120 @@ class PlanetarySystem:
         z_cm = sum(p.mass * p.z for p in self.planets) / total_mass
         
         return (x_cm, y_cm, z_cm)
+
+    @staticmethod
+    def state_vector_to_orbital_elements(
+        x: float,
+        y: float,
+        z: float,
+        vx: float,
+        vy: float,
+        vz: float,
+        central_mass: float,
+        gravitational_constant: float = 1.0,
+    ) -> OrbitalElements:
+        """
+        Translate FARGO3D's SV2OE() from planets.c.
+        """
+        d = float(np.sqrt(x * x + y * y + z * z))
+
+        hx = y * vz - z * vy
+        hy = z * vx - x * vz
+        hz = x * vy - y * vx
+        hhor = float(np.sqrt(hx * hx + hy * hy))
+
+        h2 = hx * hx + hy * hy + hz * hz
+        h = float(np.sqrt(h2))
+        inc = float(np.arcsin(hhor / h)) if h > 0.0 else 0.0
+
+        gm = gravitational_constant * central_mass
+        ax = vy * hz - vz * hy - gm * x / d
+        ay = vz * hx - vx * hz - gm * y / d
+        az = vx * hy - vy * hx - gm * z / d
+
+        avec2 = ax * ax + ay * ay + az * az
+        e = float(np.sqrt(avec2) / gm) if gm > 0.0 else 0.0
+
+        denom = gm * (1.0 - e * e)
+        a = float(h2 / denom) if abs(denom) > 0.0 else np.inf
+
+        if e != 0.0:
+            arg_e = (1.0 - d / a) / e
+            arg_e = max(-1.0, min(1.0, arg_e))
+            E = float(np.arccos(arg_e))
+        else:
+            E = 0.0
+        if x * vx + y * vy + z * vz < 0.0:
+            E = -E
+        if np.isnan(E):
+            E = 0.0 if d < a else float(np.pi)
+
+        M = float(E - e * np.sin(E))
+
+        if e > 1.0e-14:
+            arg_v = (a * (1.0 - e * e) / d - 1.0) / e
+            arg_v = max(-1.0, min(1.0, arg_v))
+            ta = float(np.arccos(arg_v))
+        else:
+            ta = 0.0
+        if E < 0.0:
+            ta = -ta
+
+        if abs(inc) > 1.0e-5:
+            an = float(np.arctan2(hy, hx) + 0.5 * np.pi)
+            if an > 2.0 * np.pi:
+                an -= 2.0 * np.pi
+        else:
+            an = 0.0
+
+        if avec2 > 0.0:
+            arg_per = (ax * np.cos(an) + ay * np.sin(an)) / np.sqrt(avec2)
+            arg_per = max(-1.0, min(1.0, float(arg_per)))
+            per = float(np.arccos(arg_per))
+            test = (
+                -hz * np.sin(an) * ax
+                + hz * np.cos(an) * ay
+                + (hx * np.sin(an) - hy * np.cos(an)) * az
+            )
+            if test < 0.0:
+                per = float(2.0 * np.pi - per)
+        else:
+            per = 0.0
+
+        if ax * ax + ay * ay > 0.0:
+            perihelion_phi = float(np.arctan2(ay, ax))
+        else:
+            perihelion_phi = float(np.arctan2(y, x))
+
+        return OrbitalElements(
+            e=e,
+            a=a,
+            M=M,
+            ta=ta,
+            per=per,
+            i=inc,
+            an=an,
+            perihelion_phi=perihelion_phi,
+        )
+
+    def get_orbital_elements(
+        self,
+        index: int,
+        star_mass: float = 1.0,
+        gravitational_constant: float = 1.0,
+    ) -> OrbitalElements:
+        """Get the FARGO3D-style orbital elements for one planet."""
+        planet = self.planets[index]
+        return self.state_vector_to_orbital_elements(
+            planet.x,
+            planet.y,
+            planet.z,
+            planet.vx,
+            planet.vy,
+            planet.vz,
+            central_mass=star_mass + planet.mass,
+            gravitational_constant=gravitational_constant,
+        )
 
 
 def create_planetary_system(

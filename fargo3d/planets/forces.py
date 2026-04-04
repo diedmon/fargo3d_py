@@ -35,6 +35,7 @@ def compute_disk_planet_forces(
     planetary_system: 'PlanetarySystem',
     exclude_hill: bool = True,
     params=None,
+    density_field=None,
 ):
     """
     Compute forces between disk and planets.
@@ -50,9 +51,13 @@ def compute_disk_planet_forces(
         planetary_system: PlanetarySystem object
         exclude_hill: Whether to exclude Hill sphere from force calculation
         params: Optional parameter set for smoothing/G/radius settings
+        density_field: Optional total-density field snapshot to use instead of
+            the live fluid density. This matches FARGO3D's Total_Density usage
+            in ComputeForce().
     """
     # Convert density to tensor
-    density = ensure_tensor(fluid.density.data)
+    density_source = fluid.density.data if density_field is None else density_field
+    density = ensure_tensor(density_source)
     
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     gravitational_constant = 1.0 if params is None else params.get("G", 1.0)
@@ -63,11 +68,12 @@ def compute_disk_planet_forces(
     reference_radius = 1.0 if params is None else params.get("R0", 1.0)
     star_mass = 1.0 if params is None else params.get("MSTAR", 1.0)
     hill_cut_enabled = False if params is None else bool(params.get("HILLCUT", False))
+    setup_name = "" if params is None else str(params.get("SETUP", "")).lower()
+    halfdisk_enabled = False if params is None else bool(
+        params.get("HALFDISK", False) or setup_name in {"p3diso", "p3diso_test"}
+    )
 
     for planet in planetary_system.planets:
-        if not planet.feel_disk:
-            continue
-        
         # Planet position
         xp = planet.x
         yp = planet.y
@@ -113,6 +119,7 @@ def compute_disk_planet_forces(
                     smoothing,
                     gravitational_constant,
                     hill_cut_enabled,
+                    halfdisk_enabled,
                     exclude_hill,
                     nx,
                     ny,
@@ -144,6 +151,7 @@ def compute_disk_planet_forces(
                     smoothing,
                     gravitational_constant,
                     hill_cut_enabled,
+                    halfdisk_enabled,
                     exclude_hill,
                     nx,
                     ny,
@@ -166,39 +174,47 @@ def compute_disk_planet_forces(
         planet.fz_ex_outer = fz_ex_outer
 
 
-def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
+def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, halfdisk_enabled, exclude_hill, nx, ny, nz):
     """
     PyTorch/GPU implementation of force computation.
     """
     device = density.device
     dtype = density.dtype
+    nghx = getattr(grid, "nghx", 0)
+    nghy = getattr(grid, "nghy", 0)
+    nghz = getattr(grid, "nghz", 0)
     
     # Create coordinate arrays
     if grid.coordsys.name == "CARTESIAN":
-        xmed = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        xmed = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        ymed = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        zmed = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
     
     elif grid.coordsys.name == "CYLINDRICAL":
-        phi = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        r = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        z = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        phi = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        r = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        z = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
         
         xmed = r * torch.cos(phi)
         ymed = r * torch.sin(phi)
         zmed = z
     
     elif grid.coordsys.name == "SPHERICAL":
-        phi = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        r = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        theta = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        phi = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        r = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        theta = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
         
         xmed = r * torch.sin(theta) * torch.cos(phi)
         ymed = r * torch.sin(theta) * torch.sin(phi)
         zmed = r * torch.cos(theta)
     
     # Compute cell volumes
-    volumes = torch.tensor(grid.volumes, device=device, dtype=dtype)
+    volumes = torch.tensor(
+        grid.volumes[nghx:nghx + nx, nghy:nghy + ny, nghz:nghz + nz],
+        device=device,
+        dtype=dtype,
+    )
+    density = density[nghx:nghx + nx, nghy:nghy + ny, nghz:nghz + nz]
     
     # Distance to planet
     dx = xmed - xp
@@ -218,6 +234,9 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     fy_cell = dy * inv_dist3
     fz_cell = dz * inv_dist3
 
+    if halfdisk_enabled:
+        fz_cell = torch.zeros_like(fz_cell)
+
     hill_cut = torch.ones_like(fx_cell)
     if hill_cut_enabled and exclude_hill:
         ratio = r3d / (hill_radius + 1e-30)
@@ -233,7 +252,7 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
 
     y_faces = grid.ymin
     nghy = getattr(grid, "nghy", 0)
-    outer_face = y_faces[nghy + ny]
+    outer_face = y_faces[nghy + ny + 1]
     inner_face = y_faces[nghy]
     planet_distance = np.sqrt(xp * xp + yp * yp + zp * zp)
     index = int(((planet_distance - inner_face) / (outer_face - inner_face + 1e-30)) * ny) + nghy
@@ -280,7 +299,7 @@ def _compute_forces_torch(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     )
 
 
-def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, exclude_hill, nx, ny, nz):
+def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing, gravitational_constant, hill_cut_enabled, halfdisk_enabled, exclude_hill, nx, ny, nz):
     """
     NumPy implementation of force computation.
     """
@@ -297,17 +316,22 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
     fyhi_outer = 0.0
     fzhi_outer = 0.0
 
+    nghx = getattr(grid, "nghx", 0)
     nghy = getattr(grid, "nghy", 0)
+    nghz = getattr(grid, "nghz", 0)
     inner_face = grid.ymin[nghy]
-    outer_face = grid.ymin[nghy + ny]
+    outer_face = grid.ymin[nghy + ny + 1]
     planet_distance = np.sqrt(xp**2 + yp**2 + zp**2)
     index = int(((planet_distance - inner_face) / (outer_face - inner_face + 1e-30)) * ny) + nghy
     
     for i in range(nx):
         for j in range(ny):
             for k in range(nz):
+                gi = i + nghx
+                gj = j + nghy
+                gk = k + nghz
                 # Cell position
-                xc, yc, zc = grid.get_cell_position(i, j, k)
+                xc, yc, zc = grid.get_cell_position(gi, gj, gk)
                 
                 # Distance to planet
                 dx = xc - xp
@@ -316,10 +340,10 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
                 r = np.sqrt(dx**2 + dy**2 + dz**2)
 
                 # Cell volume
-                dV = grid.get_volume(i, j, k)
+                dV = grid.get_volume(gi, gj, gk)
                 
                 # Mass in cell
-                dm = density[i, j, k] * dV
+                dm = density[gi, gj, gk] * dV
                 
                 # Force contribution
                 if r > 0:
@@ -342,7 +366,10 @@ def _compute_forces_numpy(density, grid, xp, yp, zp, rp, hill_radius, smoothing,
                     fy = dy * inv_dist3
                     fz = dz * inv_dist3
 
-                    if (j + nghy) < index:
+                    if halfdisk_enabled:
+                        fz = 0.0
+
+                    if gj < index:
                         fx_inner += fx
                         fy_inner += fy
                         fz_inner += fz
@@ -474,33 +501,41 @@ def _compute_torque_torch(density, grid, xp, yp, zp, smoothing, hill_radius, gra
     """
     device = density.device
     dtype = density.dtype
+    nghx = getattr(grid, "nghx", 0)
+    nghy = getattr(grid, "nghy", 0)
+    nghz = getattr(grid, "nghz", 0)
     
     # Create coordinate arrays
     if grid.coordsys.name == "CARTESIAN":
-        xmed = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        ymed = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        xmed = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        ymed = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        zmed = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
     
     elif grid.coordsys.name == "CYLINDRICAL":
-        phi = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        r = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        z = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        phi = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        r = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        z = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
         
         xmed = r * torch.cos(phi)
         ymed = r * torch.sin(phi)
         zmed = z
     
     elif grid.coordsys.name == "SPHERICAL":
-        phi = torch.tensor(grid.xmed, device=device, dtype=dtype).view(-1, 1, 1)
-        r = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        theta = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        phi = torch.tensor(grid.xmed[nghx:nghx + nx], device=device, dtype=dtype).view(-1, 1, 1)
+        r = torch.tensor(grid.ymed[nghy:nghy + ny], device=device, dtype=dtype).view(1, -1, 1)
+        theta = torch.tensor(grid.zmed[nghz:nghz + nz], device=device, dtype=dtype).view(1, 1, -1)
         
         xmed = r * torch.sin(theta) * torch.cos(phi)
         ymed = r * torch.sin(theta) * torch.sin(phi)
         zmed = r * torch.cos(theta)
     
     # Compute cell volumes
-    volumes = torch.tensor(grid.volumes, device=device, dtype=dtype)
+    volumes = torch.tensor(
+        grid.volumes[nghx:nghx + nx, nghy:nghy + ny, nghz:nghz + nz],
+        device=device,
+        dtype=dtype,
+    )
+    density = density[nghx:nghx + nx, nghy:nghy + ny, nghz:nghz + nz]
     
     # Distance to planet
     dx = xmed - xp
@@ -541,12 +576,18 @@ def _compute_torque_numpy(density, grid, xp, yp, zp, smoothing, hill_radius, gra
     NumPy implementation of torque computation.
     """
     total_torque = 0.0
+    nghx = getattr(grid, "nghx", 0)
+    nghy = getattr(grid, "nghy", 0)
+    nghz = getattr(grid, "nghz", 0)
     
     for i in range(nx):
         for j in range(ny):
             for k in range(nz):
+                gi = i + nghx
+                gj = j + nghy
+                gk = k + nghz
                 # Cell position
-                xc, yc, zc = grid.get_cell_position(i, j, k)
+                xc, yc, zc = grid.get_cell_position(gi, gj, gk)
                 
                 # Distance to planet
                 dx = xc - xp
@@ -555,8 +596,8 @@ def _compute_torque_numpy(density, grid, xp, yp, zp, smoothing, hill_radius, gra
                 r = np.sqrt(dx**2 + dy**2 + dz**2)
 
                 if r > 0:
-                    dV = grid.get_volume(i, j, k)
-                    dm = density[i, j, k] * dV
+                    dV = grid.get_volume(gi, gj, gk)
+                    dm = density[gi, gj, gk] * dV
                     dist2 = dx**2 + dy**2 + dz**2
                     hill_cut = 1.0
                     if hill_cut_enabled and exclude_hill:

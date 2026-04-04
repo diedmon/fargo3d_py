@@ -372,6 +372,123 @@ class HDF5Simulation(Simulation):
             print(f"      Feels Disk: {planet.get('feels_disk', False)}")
             print(f"      Feels Others: {planet.get('feels_others', False)}")
 
+    def _initialize_planet_output_files(self):
+        """Match FARGO3D EmptyPlanetSystemFiles() for fresh runs."""
+        if getattr(self, "_planet_files_initialized", False):
+            return
+        if self.resume_from is not None or self.planetary_system is None:
+            self._planet_files_initialized = True
+            return
+
+        os.makedirs(self.h5_output_dir, exist_ok=True)
+        for i in range(self.planetary_system.n_planets):
+            with open(os.path.join(self.h5_output_dir, f"planet{i}.dat"), "w"):
+                pass
+        self._planet_files_initialized = True
+
+    def _write_planet_sidecar_outputs(self, output_number: int, big: bool = False):
+        """
+        Match FARGO3D's WritePlanetSystemFile(TimeStep, big) sidecar outputs.
+        """
+        if self.planetary_system is None or self.planetary_system.n_planets == 0:
+            return
+        if not self.fluids:
+            return
+
+        from fargo3d.planets.forces import compute_disk_planet_forces
+        from fargo3d.output.writer import write_planet_file, write_torque_file
+
+        self._initialize_planet_output_files()
+
+        # For p3diso there is a single gas fluid, which matches the reference
+        # Total_Density used by ComputeForce().
+        fluid = self.fluids[0]
+        compute_disk_planet_forces(
+            fluid,
+            self.grid,
+            self.planetary_system,
+            exclude_hill=True,
+            params=self.params,
+            density_field=getattr(self, "_planet_force_density", None),
+        )
+
+        omega_frame = getattr(self, "omega_frame", self.params.get("OMEGAFRAME", 0.0))
+        for i, planet in enumerate(self.planetary_system.planets):
+            torque_inner = planet.x * planet.fy_inner - planet.y * planet.fx_inner
+            torque_outer = planet.x * planet.fy_outer - planet.y * planet.fx_outer
+            torque_ex_inner = planet.x * planet.fy_ex_inner - planet.y * planet.fx_ex_inner
+            torque_ex_outer = planet.x * planet.fy_ex_outer - planet.y * planet.fx_ex_outer
+            work_inner = planet.vx * planet.fx_inner + planet.vy * planet.fy_inner
+            work_outer = planet.vx * planet.fx_outer + planet.vy * planet.fy_outer
+            work_ex_inner = planet.vx * planet.fx_ex_inner + planet.vy * planet.fy_ex_inner
+            work_ex_outer = planet.vx * planet.fx_ex_outer + planet.vy * planet.fy_ex_outer
+
+            write_torque_file(
+                self.h5_output_dir,
+                i,
+                output_number,
+                torque_inner,
+                torque_outer,
+                torque_ex_inner,
+                torque_ex_outer,
+                work_inner,
+                work_outer,
+                work_ex_inner,
+                work_ex_outer,
+                self.time_info.physical_time,
+            )
+            write_planet_file(
+                self.h5_output_dir,
+                i,
+                output_number,
+                planet.x,
+                planet.y,
+                planet.z,
+                planet.vx,
+                planet.vy,
+                planet.vz,
+                planet.mass,
+                self.time_info.physical_time,
+                omega_frame,
+                big=big,
+            )
+
+    def _write_orbit_sidecar_outputs(self):
+        """Match FARGO3D's SolveOrbits() orbitN.dat output."""
+        if self.planetary_system is None or self.planetary_system.n_planets == 0:
+            return
+
+        from fargo3d.output.writer import write_orbit_file
+
+        star_mass = self.params.get("MSTAR", MSTAR)
+        for i in range(self.planetary_system.n_planets):
+            elements = self.planetary_system.get_orbital_elements(i, star_mass=star_mass)
+            write_orbit_file(
+                self.h5_output_dir,
+                i,
+                self.time_info.physical_time,
+                elements.e,
+                elements.a,
+                elements.M,
+                elements.ta,
+                elements.per,
+                self.planetary_system.x_axis_rotation_angle,
+                elements.i,
+                elements.an,
+                elements.perihelion_phi,
+            )
+
+    def _post_outer_step(self, step_index: int, ninterm: int):
+        """
+        Match FARGO3D's end-of-step WritePlanetSystemFile(TimeStep, YES)
+        followed by SolveOrbits().
+        """
+        if step_index <= 0 or ninterm <= 0:
+            return
+        output_bucket = (step_index - 1) // ninterm
+        self._write_planet_sidecar_outputs(output_bucket, big=True)
+        self._write_orbit_sidecar_outputs()
+
     def _write_h5_file(self, output_number: int):
         """
         Write a single output snapshot to an HDF5 file.
@@ -507,6 +624,7 @@ class HDF5Simulation(Simulation):
         Args:
             output_number: Output snapshot number
         """
+        self._write_planet_sidecar_outputs(output_number, big=False)
         h5_file = self._write_h5_file(output_number)
         print(f"  Written: {h5_file}")
 
