@@ -224,43 +224,34 @@ class Grid:
         self.dy = self.ymin[1:] - self.ymin[:-1]
         self.dz = self.zmin[1:] - self.zmin[:-1]
         
-        # Surface elements (Sxi, Sxj, Sxk, Syj, Syk, Szj, Szk)
-        # These are used for flux calculations
+        # Match FARGO3D LowTasks.c:
+        # Sxi is always the X-face width (dx), while the coordinate-system
+        # geometry is carried by Sxj/Syj/Szj and Sxk/Syk/Szk.
+        self.sxi = self.dx
+
         if self.coordsys == CoordinateSystem.CARTESIAN:
-            self.sxi = self.dx  # X cell size
-            self.sxj = np.ones_like(self.ymin)  # Y surface factor
-            self.sxk = np.ones_like(self.zmin)  # Z surface factor
-            self.syj = self.dy  # Y cell size
-            self.syk = np.ones_like(self.zmin)  # Z surface factor for Y
-            self.szj = np.ones_like(self.ymin)  # Y surface factor for Z
-            self.szk = self.dz  # Z cell size
+            self.sxj = self.dy
+            self.sxk = self.dz
+            self.syj = np.ones_like(self.ymed)
+            self.syk = self.dz
+            self.szj = self.dy
+            self.szk = np.ones_like(self.zmed)
             
         elif self.coordsys == CoordinateSystem.CYLINDRICAL:
-            # In cylindrical: X = phi, Y = r, Z = z
-            # sxi is arc length in phi direction: r * dphi
-            # This is a 2D array: (nx, ny)
-            self.sxi = self.dx[:, np.newaxis] * self.ymed[np.newaxis, :]
-            self.sxj = np.ones_like(self.ymin)
-            self.sxk = np.ones_like(self.zmin)
-            self.syj = self.dy  # Radial size
-            self.syk = np.ones_like(self.zmin)
-            self.szj = np.ones_like(self.ymin)
-            self.szk = self.dz  # Vertical size
+            self.sxj = self.dy
+            self.sxk = self.dz
+            self.syj = self.ymin[:-1]
+            self.syk = self.dz
+            self.szj = 0.5 * (self.ymin[1:] ** 2 - self.ymin[:-1] ** 2)
+            self.szk = np.ones_like(self.zmed)
             
         elif self.coordsys == CoordinateSystem.SPHERICAL:
-            # In spherical: X = phi, Y = r, Z = theta
-            # sxi is arc length in phi direction: r * sin(theta) * dphi
-            # This is a 3D array: (nx, ny, nz)
-            self.sxi = self.dx[:, np.newaxis, np.newaxis] * \
-                      self.ymed[np.newaxis, :, np.newaxis] * \
-                      np.sin(self.zmed[np.newaxis, np.newaxis, :])
-            self.sxj = np.ones_like(self.ymin)
-            self.sxk = np.ones_like(self.zmin)
-            self.syj = self.dy  # Radial size
-            self.syk = np.ones_like(self.zmin)
-            self.szj = np.ones_like(self.ymin)
-            # szk is arc length in theta direction: r * dtheta
-            self.szk = self.dz[:, np.newaxis] * self.ymed[np.newaxis, :]  # (ny, nz)
+            self.sxj = 0.5 * (self.ymin[1:] ** 2 - self.ymin[:-1] ** 2)
+            self.sxk = self.dz
+            self.syj = self.ymin[:-1] ** 2
+            self.syk = np.cos(self.zmin[:-1]) - np.cos(self.zmin[1:])
+            self.szj = 0.5 * (self.ymin[1:] ** 2 - self.ymin[:-1] ** 2)
+            self.szk = np.sin(self.zmin[:-1])
     
     def _init_volumes(self):
         """Initialize cell volume arrays."""
@@ -272,25 +263,29 @@ class Grid:
                          self.dz[np.newaxis, np.newaxis, :]
             
         elif self.coordsys == CoordinateSystem.CYLINDRICAL:
-            # Volume = r * dr * dphi * dz
-            # sxi already contains: r * dphi (shape: nx, ny)
-            self.inv_vj = 1.0 / self.dy
-            self.volume = self.sxi[:, :, np.newaxis] * \
-                          self.dy[np.newaxis, :, np.newaxis] * \
+            # Match LowTasks.c/define.h:
+            # InvVj(j) = 2 / (r_hi^2 - r_lo^2)
+            # Vol(i,j,k) = dphi * dz * (r_hi^2 - r_lo^2) / 2
+            shell = 0.5 * (self.ymin[1:] ** 2 - self.ymin[:-1] ** 2)
+            self.inv_vj = 1.0 / (shell + 1e-30)
+            self.volume = self.dx[:, np.newaxis, np.newaxis] * \
+                          shell[np.newaxis, :, np.newaxis] * \
                           self.dz[np.newaxis, np.newaxis, :]
             
         elif self.coordsys == CoordinateSystem.SPHERICAL:
-            # Volume = r^2 * sin(theta) * dr * dtheta * dphi
-            # sxi already contains: dphi * r * sin(theta)
-            # So volume = sxi * dr * (r * dtheta) = sxi * dy * szk_factor
-            self.inv_vj = 1.0 / self.dy
-            # szk_factor = r * dtheta for each (r, theta) combination
-            szk_factor = self.dz[np.newaxis, :] * self.ymed[:, np.newaxis]  # (ny, nz)
-            self.volume = self.sxi * \
-                          self.dy[np.newaxis, :, np.newaxis] * \
-                          szk_factor[np.newaxis, :, :]
+            # Match LowTasks.c/define.h:
+            # InvVj(j) = 3 / (r_hi^3 - r_lo^3)
+            # Syk(k) = cos(theta_lo) - cos(theta_hi)
+            # Vol(i,j,k) = dphi * Syk(k) / InvVj(j)
+            shell = (self.ymin[1:] ** 3 - self.ymin[:-1] ** 3) / 3.0
+            polar = np.cos(self.zmin[:-1]) - np.cos(self.zmin[1:])
+            self.inv_vj = 1.0 / (shell + 1e-30)
+            self.volume = self.dx[:, np.newaxis, np.newaxis] * \
+                          shell[np.newaxis, :, np.newaxis] * \
+                          polar[np.newaxis, np.newaxis, :]
         
         self.inv_volume = 1.0 / self.volume
+        self.volumes = self.volume
     
     def get_cell_position(self, i: int, j: int, k: int) -> Tuple[float, float, float]:
         """
@@ -373,13 +368,7 @@ class Grid:
         
         Translated from SurfX macro in define.h.
         """
-        if self.coordsys == CoordinateSystem.CARTESIAN:
-            return self.dy[j] * self.dz[k]
-        elif self.coordsys == CoordinateSystem.CYLINDRICAL:
-            return self.dy[j] * self.dz[k]
-        elif self.coordsys == CoordinateSystem.SPHERICAL:
-            return self.dy[j] * self.dz[k] * self.ymed[j]
-        return 0.0
+        return self.sxj[j] * self.sxk[k]
     
     def get_surface_y(self, i: int, j: int, k: int) -> float:
         """
@@ -387,13 +376,7 @@ class Grid:
         
         Translated from SurfY macro in define.h.
         """
-        if self.coordsys == CoordinateSystem.CARTESIAN:
-            return self.dx[i] * self.dz[k]
-        elif self.coordsys == CoordinateSystem.CYLINDRICAL:
-            return self.dx[i] * self.ymed[j] * self.dz[k]
-        elif self.coordsys == CoordinateSystem.SPHERICAL:
-            return self.dx[i] * self.ymed[j] * np.sin(self.zmed[k]) * self.dz[k]
-        return 0.0
+        return self.syj[j] * self.syk[k] * self.sxi[i]
     
     def get_surface_z(self, i: int, j: int, k: int) -> float:
         """
@@ -401,13 +384,7 @@ class Grid:
         
         Translated from SurfZ macro in define.h.
         """
-        if self.coordsys == CoordinateSystem.CARTESIAN:
-            return self.dx[i] * self.dy[j]
-        elif self.coordsys == CoordinateSystem.CYLINDRICAL:
-            return self.dx[i] * self.ymed[j] * self.dy[j]
-        elif self.coordsys == CoordinateSystem.SPHERICAL:
-            return self.dx[i] * self.ymed[j] * np.sin(self.zmed[k]) * self.dy[j]
-        return 0.0
+        return self.szj[j] * self.szk[k] * self.sxi[i]
     
     def get_volume(self, i: int, j: int, k: int) -> float:
         """
@@ -415,7 +392,7 @@ class Grid:
         
         Translated from Vol macro in define.h.
         """
-        return self.volume[i % self.nx, j % self.ny, k % self.nz]
+        return self.volume[i, j, k]
     
     def get_min_dx(self) -> float:
         """

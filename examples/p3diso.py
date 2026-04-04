@@ -78,7 +78,6 @@ def get_p3diso_config() -> Dict[str, Any]:
             },
         ],
         'THICKNESSSMOOTHING': 0.1,              # Smoothing parameter in disk thickness
-        'ROCHELIMIT': 0.3,                       # Roche lobe smoothing radius
         
         # Numerical method parameters
         'DISK': True,

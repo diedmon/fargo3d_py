@@ -56,6 +56,7 @@ def compute_momenta_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
     dtype = vx.dtype if HAS_TORCH and isinstance(vx, torch.Tensor) else np.float64
     
     # Get coordinate arrays
+    nghx = getattr(grid, 'nghx', 0)
     nghy = getattr(grid, 'nghy', 3)
     nghz = getattr(grid, 'nghz', 3)
     
@@ -71,25 +72,42 @@ def compute_momenta_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         if grid.coordsys.name == "SPHERICAL":
             rcyl = ymed_3d * torch.sin(zmed_3d)
             # Mmx = (vx[i] + rcyl*OMEGAFRAME) * rcyl * rho[i]
-            fluid.mmx.data = (vx + rcyl * omega_frame) * rcyl * rho
-            # Mpx = (vx[i+1] + rcyl*OMEGAFRAME) * rcyl * rho[i]
-            # Need vx at i+1 (periodic in X)
-            vx_xp = torch.roll(vx, -1, dims=0)
-            fluid.mpx.data = (vx_xp + rcyl * omega_frame) * rcyl * rho
+            if nghx > 0:
+                fluid.mmx.data[:-1] = (vx[:-1] + rcyl[:-1] * omega_frame) * rcyl[:-1] * rho[:-1]
+            else:
+                fluid.mmx.data = (vx + rcyl * omega_frame) * rcyl * rho
+            if nghx > 0:
+                fluid.mpx.data[:-1] = (vx[1:] + rcyl[:-1] * omega_frame) * rcyl[:-1] * rho[:-1]
+            else:
+                vx_xp = torch.roll(vx, -1, dims=0)
+                fluid.mpx.data = (vx_xp + rcyl * omega_frame) * rcyl * rho
             
         elif grid.coordsys.name == "CYLINDRICAL":
-            fluid.mmx.data = (vx + ymed_3d * omega_frame) * ymed_3d * rho
-            vx_xp = torch.roll(vx, -1, dims=0)
-            fluid.mpx.data = (vx_xp + ymed_3d * omega_frame) * ymed_3d * rho
+            if nghx > 0:
+                fluid.mmx.data[:-1] = (vx[:-1] + ymed_3d[:-1] * omega_frame) * ymed_3d[:-1] * rho[:-1]
+            else:
+                fluid.mmx.data = (vx + ymed_3d * omega_frame) * ymed_3d * rho
+            if nghx > 0:
+                fluid.mpx.data[:-1] = (vx[1:] + ymed_3d[:-1] * omega_frame) * ymed_3d[:-1] * rho[:-1]
+            else:
+                vx_xp = torch.roll(vx, -1, dims=0)
+                fluid.mpx.data = (vx_xp + ymed_3d * omega_frame) * ymed_3d * rho
             
         else:  # CARTESIAN
-            fluid.mmx.data = vx * rho
-            vx_xp = torch.roll(vx, -1, dims=0)
-            fluid.mpx.data = vx_xp * rho
+            if nghx > 0:
+                fluid.mmx.data[:-1] = vx[:-1] * rho[:-1]
+            else:
+                fluid.mmx.data = vx * rho
+            if nghx > 0:
+                fluid.mpx.data[:-1] = vx[1:] * rho[:-1]
+            else:
+                vx_xp = torch.roll(vx, -1, dims=0)
+                fluid.mpx.data = vx_xp * rho
     else:
         # CPU implementation
         ymed = grid.ymed
         zmed = grid.zmed
+        size_x = nx - 1 if nghx > 0 else nx
         
         if grid.coordsys.name == "SPHERICAL":
             for k in range(nz):
@@ -98,9 +116,8 @@ def compute_momenta_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
                     sin_theta = np.sin(zmed[k])
                     rcyl = r * sin_theta
                     
-                    for i in range(nx):
-                        # Periodic boundary in X
-                        ip1 = (i + 1) % nx
+                    for i in range(size_x):
+                        ip1 = i + 1 if nghx > 0 else (i + 1) % nx
                         
                         fluid.mmx.data[i, j, k] = (vx[i, j, k] + rcyl * omega_frame) * rcyl * rho[i, j, k]
                         fluid.mpx.data[i, j, k] = (vx[ip1, j, k] + rcyl * omega_frame) * rcyl * rho[i, j, k]
@@ -108,15 +125,15 @@ def compute_momenta_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         elif grid.coordsys.name == "CYLINDRICAL":
             for j in range(ny):
                 r = ymed[j]
-                for i in range(nx):
-                    ip1 = (i + 1) % nx
+                for i in range(size_x):
+                    ip1 = i + 1 if nghx > 0 else (i + 1) % nx
                     for k in range(nz):
                         fluid.mmx.data[i, j, k] = (vx[i, j, k] + r * omega_frame) * r * rho[i, j, k]
                         fluid.mpx.data[i, j, k] = (vx[ip1, j, k] + r * omega_frame) * r * rho[i, j, k]
         else:
             # CARTESIAN
-            for i in range(nx):
-                ip1 = (i + 1) % nx
+            for i in range(size_x):
+                ip1 = i + 1 if nghx > 0 else (i + 1) % nx
                 for j in range(ny):
                     for k in range(nz):
                         fluid.mmx.data[i, j, k] = vx[i, j, k] * rho[i, j, k]
@@ -263,24 +280,28 @@ def new_velocity_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
     dtype = rho.dtype if HAS_TORCH and isinstance(rho, torch.Tensor) else np.float64
     
     # Get cell volumes
-    cell_volume = _get_cell_volumes(grid, device, dtype)
+    cell_volume = _get_cell_volumes(grid, device, dtype, rho.shape)
     nghx = getattr(grid, 'nghx', 0)
+    xim = 1 if nghx > 0 else 0
     
     if HAS_TORCH and isinstance(rho, torch.Tensor):
         # GPU implementation
-        # Get momentum from left neighbor
-        mpx_xm = torch.roll(mpx, 1, dims=0)
-        
-        # Get density from left neighbor
-        rho_xm = torch.roll(rho, 1, dims=0)
-        
-        # Get volume from left neighbor
-        vol_xm = torch.roll(cell_volume, 1, dims=0)
+        if nghx > 0:
+            mpx_xm = torch.zeros_like(mpx)
+            mpx_xm[1:] = mpx[:-1]
+            rho_xm = torch.zeros_like(rho)
+            rho_xm[1:] = rho[:-1]
+            vol_xm = torch.zeros_like(cell_volume)
+            vol_xm[1:] = cell_volume[:-1]
+        else:
+            mpx_xm = torch.roll(mpx, 1, dims=0)
+            rho_xm = torch.roll(rho, 1, dims=0)
+            vol_xm = torch.roll(cell_volume, 1, dims=0)
         
         # Volume-weighted reconstruction
         numerator = mmx * cell_volume + mpx_xm * vol_xm
         denominator = (rho * cell_volume + rho_xm * vol_xm)
-        i_slice = slice(nghx, nx)
+        i_slice = slice(xim, nx)
         j_slice = slice(1, ny)
         k_slice = slice(1, nz)
         
@@ -315,8 +336,8 @@ def new_velocity_x(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         ymed = grid.ymed
         zmed = grid.zmed
         
-        for i in range(nghx, nx):
-            im1 = (i - 1) % nx  # Periodic in X
+        for i in range(xim, nx):
+            im1 = i - 1 if nghx > 0 else (i - 1) % nx
             for j in range(1, ny):
                 for k in range(1, nz):
                     vol = cell_volume[i, j, k] if hasattr(cell_volume, 'shape') else 1.0
@@ -360,8 +381,9 @@ def new_velocity_y(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
     dtype = rho.dtype if HAS_TORCH and isinstance(rho, torch.Tensor) else np.float64
     
     # Get cell volumes
-    cell_volume = _get_cell_volumes(grid, device, dtype)
+    cell_volume = _get_cell_volumes(grid, device, dtype, rho.shape)
     nghx = getattr(grid, 'nghx', 0)
+    xim = 1 if nghx > 0 else 0
     
     if HAS_TORCH and isinstance(rho, torch.Tensor):
         # GPU implementation
@@ -383,7 +405,7 @@ def new_velocity_y(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         # Volume-weighted reconstruction
         numerator = mmy * cell_volume + mpy_ym * vol_ym
         denominator = rho * cell_volume + rho_ym * vol_ym
-        i_slice = slice(nghx, nx)
+        i_slice = slice(xim, nx)
         j_slice = slice(1, ny)
         k_slice = slice(1, nz)
 
@@ -395,7 +417,7 @@ def new_velocity_y(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         # CPU implementation
         for j in range(1, ny):
             jm1 = max(j - 1, 0)
-            for i in range(nghx, nx):
+            for i in range(xim, nx):
                 for k in range(1, nz):
                     vol = cell_volume[i, j, k] if hasattr(cell_volume, 'shape') else 1.0
                     vol_jm1 = cell_volume[i, jm1, k] if hasattr(cell_volume, 'shape') else 1.0
@@ -429,8 +451,9 @@ def new_velocity_z(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
     dtype = rho.dtype if HAS_TORCH and isinstance(rho, torch.Tensor) else np.float64
     
     # Get cell volumes
-    cell_volume = _get_cell_volumes(grid, device, dtype)
+    cell_volume = _get_cell_volumes(grid, device, dtype, rho.shape)
     nghx = getattr(grid, 'nghx', 0)
+    xim = 1 if nghx > 0 else 0
     
     if HAS_TORCH and isinstance(rho, torch.Tensor):
         # GPU implementation
@@ -452,7 +475,7 @@ def new_velocity_z(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         # Volume-weighted reconstruction
         numerator = mmz * cell_volume + mpz_zm * vol_zm
         denominator = rho * cell_volume + rho_zm * vol_zm
-        i_slice = slice(nghx, nx)
+        i_slice = slice(xim, nx)
         j_slice = slice(1, ny)
         k_slice = slice(1, nz)
         
@@ -474,7 +497,7 @@ def new_velocity_z(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
         
         for k in range(1, nz):
             km1 = max(k - 1, 0)
-            for i in range(nghx, nx):
+            for i in range(xim, nx):
                 for j in range(1, ny):
                     vol = cell_volume[i, j, k] if hasattr(cell_volume, 'shape') else 1.0
                     vol_km1 = cell_volume[i, j, km1] if hasattr(cell_volume, 'shape') else 1.0
@@ -489,7 +512,7 @@ def new_velocity_z(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 0.0):
                         fluid.vz.data[i, j, k] = numerator / (denominator + 1e-30)
 
 
-def _get_cell_volumes(grid: 'Grid', device, dtype):
+def _get_cell_volumes(grid: 'Grid', device, dtype, shape=None):
     """
     Compute cell volumes for the grid including ghost cells.
     
@@ -501,51 +524,67 @@ def _get_cell_volumes(grid: 'Grid', device, dtype):
     
     Returns volumes for the FULL field including ghost cells.
     """
-    nx = grid.nx
-    ny = grid.ny
-    nz = grid.nz
-    nghy = getattr(grid, 'nghy', 3)
-    nghz = getattr(grid, 'nghz', 3)
-    
-    # Total dimensions including ghost cells
-    ny_tot = ny + 2 * nghy
-    nz_tot = nz + 2 * nghz
-    
-    if HAS_TORCH and device is not None:
-        # Use full coordinate arrays including ghost cells
-        ymed_full = torch.tensor(grid.ymed, device=device, dtype=dtype)
-        zmed_full = torch.tensor(grid.zmed, device=device, dtype=dtype)
-        
-        if grid.coordsys.name == "SPHERICAL":
-            # r^2 * sin(theta)
-            r = ymed_full.view(1, -1, 1)
-            theta = zmed_full.view(1, 1, -1)
-            vol_factor = (r ** 2) * torch.sin(theta)
-            vol_factor = vol_factor.expand(nx, ny_tot, nz_tot)
-        elif grid.coordsys.name == "CYLINDRICAL":
-            # r
-            r = ymed_full.view(1, -1, 1)
-            vol_factor = r.expand(nx, ny_tot, nz_tot)
-        else:
-            # Cartesian: uniform volume
-            vol_factor = torch.ones((nx, ny_tot, nz_tot), device=device, dtype=dtype)
+    if shape is None:
+        nx_tot = len(grid.dx)
+        ny_tot = len(grid.dy)
+        nz_tot = len(grid.dz)
     else:
-        ymed_full = grid.ymed
-        zmed_full = grid.zmed
-        
+        nx_tot, ny_tot, nz_tot = shape
+
+    nghx = getattr(grid, 'nghx', 0)
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nghz', 0)
+
+    def _select_faces(face, ncell, nghost):
+        if len(face) == ncell + 1:
+            return face
+        if ncell == getattr(grid, 'nx', -1) and len(face) >= nghost + ncell + 1:
+            return face[nghost:nghost + ncell + 1]
+        if ncell == getattr(grid, 'ny', -1) and len(face) >= nghost + ncell + 1:
+            return face[nghost:nghost + ncell + 1]
+        if ncell == getattr(grid, 'nz', -1) and len(face) >= nghost + ncell + 1:
+            return face[nghost:nghost + ncell + 1]
+        raise ValueError(f"Cannot match face array of length {len(face)} to {ncell} cells")
+
+    x_faces = _select_faces(grid.xmin, nx_tot, nghx)
+    y_faces = _select_faces(grid.ymin, ny_tot, nghy)
+    z_faces = _select_faces(grid.zmin, nz_tot, nghz)
+
+    if HAS_TORCH and device is not None:
+        x_faces_t = torch.as_tensor(x_faces, device=device, dtype=dtype)
+        y_faces_t = torch.as_tensor(y_faces, device=device, dtype=dtype)
+        z_faces_t = torch.as_tensor(z_faces, device=device, dtype=dtype)
+
+        dx = (x_faces_t[1:] - x_faces_t[:-1]).view(nx_tot, 1, 1)
+
         if grid.coordsys.name == "SPHERICAL":
-            vol_factor = np.ones((nx, ny_tot, nz_tot))
-            for j in range(ny_tot):
-                for k in range(nz_tot):
-                    r = ymed_full[j]
-                    theta = zmed_full[k]
-                    vol_factor[:, j, k] = (r ** 2) * np.sin(theta)
-        elif grid.coordsys.name == "CYLINDRICAL":
-            vol_factor = np.ones((nx, ny_tot, nz_tot))
-            for j in range(ny_tot):
-                r = ymed_full[j]
-                vol_factor[:, j, :] = r
-        else:
-            vol_factor = np.ones((nx, ny_tot, nz_tot))
-    
-    return vol_factor
+            shell = ((y_faces_t[1:] ** 3 - y_faces_t[:-1] ** 3) / 3.0).view(1, ny_tot, 1)
+            polar = (torch.cos(z_faces_t[:-1]) - torch.cos(z_faces_t[1:])).view(1, 1, nz_tot)
+            return dx * shell * polar
+        if grid.coordsys.name == "CYLINDRICAL":
+            annulus = (0.5 * (y_faces_t[1:] ** 2 - y_faces_t[:-1] ** 2)).view(1, ny_tot, 1)
+            dz = (z_faces_t[1:] - z_faces_t[:-1]).view(1, 1, nz_tot)
+            return dx * annulus * dz
+
+        dy = (y_faces_t[1:] - y_faces_t[:-1]).view(1, ny_tot, 1)
+        dz = (z_faces_t[1:] - z_faces_t[:-1]).view(1, 1, nz_tot)
+        return dx * dy * dz
+
+    x_faces_np = np.asarray(x_faces, dtype=np.float64)
+    y_faces_np = np.asarray(y_faces, dtype=np.float64)
+    z_faces_np = np.asarray(z_faces, dtype=np.float64)
+
+    dx = (x_faces_np[1:] - x_faces_np[:-1]).reshape(nx_tot, 1, 1)
+
+    if grid.coordsys.name == "SPHERICAL":
+        shell = ((y_faces_np[1:] ** 3 - y_faces_np[:-1] ** 3) / 3.0).reshape(1, ny_tot, 1)
+        polar = (np.cos(z_faces_np[:-1]) - np.cos(z_faces_np[1:])).reshape(1, 1, nz_tot)
+        return dx * shell * polar
+    if grid.coordsys.name == "CYLINDRICAL":
+        annulus = (0.5 * (y_faces_np[1:] ** 2 - y_faces_np[:-1] ** 2)).reshape(1, ny_tot, 1)
+        dz = (z_faces_np[1:] - z_faces_np[:-1]).reshape(1, 1, nz_tot)
+        return dx * annulus * dz
+
+    dy = (y_faces_np[1:] - y_faces_np[:-1]).reshape(1, ny_tot, 1)
+    dz = (z_faces_np[1:] - z_faces_np[:-1]).reshape(1, 1, nz_tot)
+    return dx * dy * dz

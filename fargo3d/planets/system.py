@@ -50,6 +50,7 @@ class PlanetarySystem:
         """
         self.planets: List[Planet] = []
         self.n_planets = 0
+        self.x_axis_rotation_angle = 0.0
         
         # Indirect term (acceleration from disk on star)
         self.indirect_x = 0.0
@@ -225,6 +226,7 @@ class PlanetarySystem:
         """Rotate positions and velocities by the frame angle, like RotatePsys()."""
         sint = np.sin(angle)
         cost = np.cos(angle)
+        self.x_axis_rotation_angle = (self.x_axis_rotation_angle + angle) % (2.0 * np.pi)
         for planet in self.planets:
             xt = planet.x
             yt = planet.y

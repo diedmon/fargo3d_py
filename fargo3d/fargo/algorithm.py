@@ -277,45 +277,52 @@ def compute_vmed(
     vx_has_ghost_yz = (ny > grid.ny) or (nz > grid.nz)
     
     if HAS_TORCH and isinstance(vx, torch.Tensor):
-        return _compute_vmed_torch(vx, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
+        return _compute_vmed_torch(vx, grid, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
     else:
-        return _compute_vmed_numpy(vx, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
+        return _compute_vmed_numpy(vx, grid, nx, ny, nz, nghx, nghy, nghz, grid.nx, grid.ny, grid.nz, vx_has_ghost_x, vx_has_ghost_yz)
 
 
-def _compute_vmed_numpy(vx: np.ndarray, nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool) -> np.ndarray:
+def _compute_vmed_numpy(vx: np.ndarray, grid: 'Grid', nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool) -> np.ndarray:
     """
     NumPy implementation of azimuthal averaging.
     
-    CRITICAL: Only average over ACTIVE cells in X direction.
-    Ghost cells in Y/Z are preserved in the output.
-    
-    vx_med[j, k] = (1/grid_nx) * sum_{i=nghx}^{nghx+grid_nx-1} vx[i, j, k]
+    Match FARGO3D ComputeVweight()+reduction_SUM():
+    vx_med[j, k] = sum_i vx[i,j,k] * dx_i / (XMAX-XMIN)
     """
     if has_ghost_x:
-        # Only average over active cells in X direction
         vx_active_x = vx[nghx:nghx + grid_nx, :, :]
-        vx_med = np.mean(vx_active_x, axis=0)
+        dx_active = np.asarray(grid.dx[nghx:nghx + grid_nx], dtype=vx.dtype).reshape(-1, 1, 1)
+        x_extent = float(grid.xmin[nghx + grid_nx] - grid.xmin[nghx])
     else:
-        # No ghost cells in X, average over all
-        vx_med = np.mean(vx, axis=0)
+        vx_active_x = vx[:grid_nx, :, :]
+        dx_active = np.asarray(grid.dx[:grid_nx], dtype=vx.dtype).reshape(-1, 1, 1)
+        x_extent = float(grid.xmin[grid_nx] - grid.xmin[0])
+
+    vx_med = np.sum(vx_active_x * dx_active, axis=0) / (x_extent + 1e-30)
     
     return vx_med
 
 
-def _compute_vmed_torch(vx, nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool):
+def _compute_vmed_torch(vx, grid: 'Grid', nx: int, ny: int, nz: int, nghx: int, nghy: int, nghz: int, grid_nx: int, grid_ny: int, grid_nz: int, has_ghost_x: bool, has_ghost_yz: bool):
     """
     PyTorch implementation of azimuthal averaging.
     
-    CRITICAL: Only average over ACTIVE cells in X direction.
-    Ghost cells in Y/Z are preserved in the output.
+    Match FARGO3D ComputeVweight()+reduction_SUM():
+    vx_med[j, k] = sum_i vx[i,j,k] * dx_i / (XMAX-XMIN)
     """
+    device = vx.device
+    dtype = vx.dtype
+
     if has_ghost_x:
-        # Only average over active cells in X direction
         vx_active_x = vx[nghx:nghx + grid_nx, :, :]
-        vx_med = torch.mean(vx_active_x, dim=0)
+        dx_active = torch.as_tensor(grid.dx[nghx:nghx + grid_nx], device=device, dtype=dtype).view(-1, 1, 1)
+        x_extent = torch.as_tensor(grid.xmin[nghx + grid_nx] - grid.xmin[nghx], device=device, dtype=dtype)
     else:
-        # No ghost cells in X, average over all
-        vx_med = torch.mean(vx, dim=0)
+        vx_active_x = vx[:grid_nx, :, :]
+        dx_active = torch.as_tensor(grid.dx[:grid_nx], device=device, dtype=dtype).view(-1, 1, 1)
+        x_extent = torch.as_tensor(grid.xmin[grid_nx] - grid.xmin[0], device=device, dtype=dtype)
+
+    vx_med = torch.sum(vx_active_x * dx_active, dim=0) / (x_extent + 1e-30)
     
     return vx_med
 
@@ -324,19 +331,25 @@ def _compute_vmed_torch(vx, nx: int, ny: int, nz: int, nghx: int, nghy: int, ngh
 def compute_vmed_kernel(
     vx: np.ndarray,
     vx_med: np.ndarray,
-    nx: int,
+    dx_active: np.ndarray,
+    x_extent: float,
+    nghx: int,
+    nx_active: int,
     ny: int,
     nz: int,
 ):
     """
-    JIT-compiled kernel for azimuthal averaging.
+    JIT-compiled kernel for FARGO3D-style azimuthal averaging.
+
+    Match compute_vmed.c:
+    vx_med[j, k] = sum_i vx[i,j,k] * dx_i / (XMAX-XMIN)
     """
     for j in prange(ny):
         for k in range(nz):
             total = 0.0
-            for i in range(nx):
-                total += vx[i, j, k]
-            vx_med[j, k] = total / nx
+            for ia in range(nx_active):
+                total += vx[nghx + ia, j, k] * dx_active[ia]
+            vx_med[j, k] = total / x_extent
 
 
 def change_frame(
@@ -363,11 +376,15 @@ def change_frame(
         Velocity in new frame
     """
     nx, ny, nz = vx.shape
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nghz', 0)
+    grid_ny = getattr(grid, 'ny', ny)
+    grid_nz = getattr(grid, 'nz', nz)
     
     if HAS_TORCH and isinstance(vx, torch.Tensor):
-        return _change_frame_torch(vx, vx_med, direction, nx, ny, nz)
+        return _change_frame_torch(vx, vx_med, direction, nx, ny, nz, nghy, nghz, grid_ny, grid_nz)
     else:
-        return _change_frame_numpy(vx, vx_med, direction, nx, ny, nz)
+        return _change_frame_numpy(vx, vx_med, direction, nx, ny, nz, nghy, nghz, grid_ny, grid_nz)
 
 
 def _change_frame_numpy(
@@ -377,14 +394,26 @@ def _change_frame_numpy(
     nx: int,
     ny: int,
     nz: int,
+    nghy: int,
+    nghz: int,
+    grid_ny: int,
+    grid_nz: int,
 ) -> np.ndarray:
     """NumPy implementation of frame change."""
     vx_new = vx.copy()
-    
-    for j in range(ny):
-        for k in range(nz):
-            for i in range(nx):
-                vx_new[i, j, k] = vx[i, j, k] + direction * vx_med[j, k]
+
+    if vx_med.shape == (ny, nz):
+        vx_new += direction * vx_med[np.newaxis, :, :]
+        return vx_new
+
+    if vx_med.shape == (grid_ny, grid_nz):
+        vx_new[:, nghy:nghy + grid_ny, nghz:nghz + grid_nz] += direction * vx_med[np.newaxis, :, :]
+        return vx_new
+
+    raise ValueError(
+        f"vx_med shape {vx_med.shape} does not match full Y/Z shape {(ny, nz)} "
+        f"or active shape {(grid_ny, grid_nz)}"
+    )
     
     return vx_new
 
@@ -396,13 +425,26 @@ def _change_frame_torch(
     nx: int,
     ny: int,
     nz: int,
+    nghy: int,
+    nghz: int,
+    grid_ny: int,
+    grid_nz: int,
 ):
     """PyTorch implementation of frame change."""
     vx_new = vx.clone()
-    
-    for j in range(ny):
-        for k in range(nz):
-            vx_new[:, j, k] = vx[:, j, k] + direction * vx_med[j, k]
+
+    if tuple(vx_med.shape) == (ny, nz):
+        vx_new += direction * vx_med.view(1, ny, nz)
+        return vx_new
+
+    if tuple(vx_med.shape) == (grid_ny, grid_nz):
+        vx_new[:, nghy:nghy + grid_ny, nghz:nghz + grid_nz] += direction * vx_med.view(1, grid_ny, grid_nz)
+        return vx_new
+
+    raise ValueError(
+        f"vx_med shape {tuple(vx_med.shape)} does not match full Y/Z shape {(ny, nz)} "
+        f"or active shape {(grid_ny, grid_nz)}"
+    )
     
     return vx_new
 
@@ -468,18 +510,16 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
     Fully vectorized GPU implementation using PyTorch.
 
     Optimizations:
-    - Pre-compute zone_size_x as a 2D tensor (broadcast)
+    - Pre-compute zone_size_x on the same mesh as the C kernel
     - Use torch operations for rounding
-    - Broadcast vx_frac from 2D to 3D in single operation
+    - Build vx_frac on the full X/Y/Z mesh
     - No Python loops over grid dimensions
     """
     device = vx_med.device
     dtype = vx_med.dtype
 
-    # Get base dx (uniform in azimuthal direction)
-    dx = grid.dx[0]
-
     # Get ghost cell counts (default to 0 if not present)
+    nghx = getattr(grid, 'nghx', 0)
     nghy = getattr(grid, 'nghy', 0)
     nghz = getattr(grid, 'nzgh', 0) if hasattr(grid, 'nzgh') else getattr(grid, 'nghz', 0)
     
@@ -496,36 +536,35 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
         zmed_work = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
         ny_work, nz_work = vx_med.shape
 
-    # Build zone_size_x as a 2D tensor [ny, nz]
+    if len(grid.dx) == nx:
+        dx_work = torch.as_tensor(grid.dx, device=device, dtype=dtype).view(nx, 1, 1)
+    elif len(grid.dx) >= nghx + nx:
+        dx_work = torch.as_tensor(grid.dx[nghx:nghx + nx], device=device, dtype=dtype).view(nx, 1, 1)
+    else:
+        raise ValueError(
+            f"grid.dx size {len(grid.dx)} is incompatible with nx={nx} and nghx={nghx}"
+        )
+
+    # Build zone_size_x on the same mesh as compute_residual.c:
+    # nshift uses the i=0 plane while the fractional residual uses the full X mesh.
     if grid.coordsys.name == "SPHERICAL":
-        # zone_size_x = dx * r * sin(theta)
         r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
         theta = torch.tensor(zmed_work, device=device, dtype=dtype).view(1, -1)
-        zone_size_x = dx * r * torch.sin(theta)  # [ny, nz] via broadcast
+        zone_size_x_yz = r * torch.sin(theta)
     elif grid.coordsys.name == "CYLINDRICAL":
-        # zone_size_x = dx * r
         r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
-        zone_size_x = dx * r  # [ny, 1] broadcast to [ny, nz]
+        zone_size_x_yz = r
     else:
-        # Cartesian: zone_size_x = dx (scalar, broadcast everywhere)
-        zone_size_x = dx
+        zone_size_x_yz = torch.ones((ny_work, nz_work), device=device, dtype=dtype)
 
-    # Compute ntilde = vx_med * dt / zone_size_x on the same mesh as FARGO3D.
-    ntilde = vx_med_work * dt / zone_size_x
+    zone_size_x_first = dx_work[0] * zone_size_x_yz
+    ntilde = vx_med_work * dt / zone_size_x_first
 
-    # Compute nround = floor(ntilde + 0.5) -- round to nearest integer
-    nround = torch.floor(ntilde + 0.5)  # [ny_active, nz_active]
+    nround = torch.floor(ntilde + 0.5)
+    nshift = nround.to(torch.int32)
 
-    # nshift as int32
-    nshift = nround.to(torch.int32)  # [ny_active, nz_active]
-
-    # Compute fractional residual velocity
-    # vx_frac_val = (ntilde - nround) * zone_size_x / dt  [ny_active, nz_active]
-    vx_frac_val = (ntilde - nround) * zone_size_x / dt
-
-    # Broadcast vx_frac from [ny, nz] to [nx, ny, nz]
-    # Use expand which creates a view (no memory copy)
-    vx_frac = vx_frac_val.view(1, ny_work, nz_work).expand(nx, -1, -1).clone()
+    zone_size_x_full = dx_work * zone_size_x_yz.view(1, ny_work, nz_work)
+    vx_frac = (ntilde.view(1, ny_work, nz_work) - nround.view(1, ny_work, nz_work)) * zone_size_x_full / dt
 
     return nshift, vx_frac
 
@@ -536,10 +575,8 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
     """
     dtype = vx_med.dtype
 
-    # Get base dx
-    dx = grid.dx[0]
-
     # Get ghost cell counts (default to 0 if not present)
+    nghx = getattr(grid, 'nghx', 0)
     nghy = getattr(grid, 'nghy', 0)
     nghz = getattr(grid, 'nghz', 0)
     
@@ -556,31 +593,35 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
         zmed_work = grid.zmed[nghz:nghz + nz_active] if len(grid.zmed) > nz_active else grid.zmed
         ny_work, nz_work = vx_med.shape
 
-    # Build zone_size_x as a 2D array
+    if len(grid.dx) == nx:
+        dx_work = np.asarray(grid.dx, dtype=dtype).reshape(nx, 1, 1)
+    elif len(grid.dx) >= nghx + nx:
+        dx_work = np.asarray(grid.dx[nghx:nghx + nx], dtype=dtype).reshape(nx, 1, 1)
+    else:
+        raise ValueError(
+            f"grid.dx size {len(grid.dx)} is incompatible with nx={nx} and nghx={nghx}"
+        )
+
+    # Build zone_size_x on the same mesh as compute_residual.c:
+    # nshift uses the i=0 plane while the fractional residual uses the full X mesh.
     if grid.coordsys.name == "SPHERICAL":
         r = np.asarray(ymed_work).reshape(-1, 1)
         theta = np.asarray(zmed_work).reshape(1, -1)
-        zone_size_x = dx * r * np.sin(theta)  # [ny, nz]
+        zone_size_x_yz = r * np.sin(theta)
     elif grid.coordsys.name == "CYLINDRICAL":
         r = np.asarray(ymed_work).reshape(-1, 1)
-        zone_size_x = dx * r  # [ny, 1]
+        zone_size_x_yz = r
     else:
-        zone_size_x = dx
+        zone_size_x_yz = np.ones((ny_work, nz_work), dtype=dtype)
 
-    # Compute ntilde = vx_med * dt / zone_size_x on the same mesh as FARGO3D.
-    ntilde = vx_med_work * dt / zone_size_x
+    zone_size_x_first = dx_work[0] * zone_size_x_yz
+    ntilde = vx_med_work * dt / zone_size_x_first
 
-    # Compute nround = floor(ntilde + 0.5)
     nround = np.floor(ntilde + 0.5)
-
-    # nshift as int32
     nshift = nround.astype(np.int32)
 
-    # Compute fractional residual velocity
-    vx_frac_val = (ntilde - nround) * zone_size_x / dt
-
-    # Broadcast to 3D: [nx, ny, nz]
-    vx_frac = np.broadcast_to(vx_frac_val[np.newaxis, :, :], (nx, ny_work, nz_work)).copy()
+    zone_size_x_full = dx_work * zone_size_x_yz.reshape(1, ny_work, nz_work)
+    vx_frac = ((ntilde - nround).reshape(1, ny_work, nz_work) * zone_size_x_full / dt).copy()
 
     return nshift, vx_frac
 
@@ -614,37 +655,66 @@ def compute_nshift(
         Integer array of shift amounts
     """
     ny, nz = vx_med.shape
+    nghy = getattr(grid, 'nghy', 0)
+    nghz = getattr(grid, 'nghz', 0)
 
     if HAS_TORCH and isinstance(vx_med, torch.Tensor):
         nshift = torch.zeros((ny, nz), dtype=torch.int32, device=vx_med.device)
+        dtype = vx_med.dtype
+        device = vx_med.device
     else:
         nshift = np.zeros((ny, nz), dtype=np.int32)
 
     # Get base dx (uniform in azimuthal direction)
-    dx = grid.dx[0]  # Assuming uniform spacing in X
+    dx = grid.dx[0]
 
-    for j in range(ny):
-        for k in range(nz):
-            # Compute zone_size_x based on coordinate system
-            if grid.coordsys.name == "SPHERICAL":
-                # zone_size_x = dx * r * sin(theta)
-                r = grid.ymed[j]
-                theta = grid.zmed[k]
-                zone_size_x = dx * r * np.sin(theta)
-            elif grid.coordsys.name == "CYLINDRICAL":
-                # zone_size_x = dx * r
-                r = grid.ymed[j]
-                zone_size_x = dx * r
-            else:
-                # Cartesian: zone_size_x = dx
-                zone_size_x = dx
+    if len(grid.ymed) == ny:
+        ymed_work = grid.ymed
+    elif ny == getattr(grid, 'ny', ny) and len(grid.ymed) >= nghy + ny:
+        ymed_work = grid.ymed[nghy:nghy + ny]
+    else:
+        raise ValueError(
+            f"vx_med Y size {ny} is incompatible with grid ymed size {len(grid.ymed)} "
+            f"and active size {getattr(grid, 'ny', ny)}"
+        )
 
-            # FARGO3D: ntilde = vxmed * dt / zone_size_x
-            ntilde = vx_med[j, k] * dt / zone_size_x
-            # FARGO3D: nround = floor(ntilde + 0.5) -- round to nearest integer
-            # This is different from int() which truncates towards zero
-            nround = np.floor(ntilde + 0.5)
-            nshift[j, k] = int(nround)
+    if len(grid.zmed) == nz:
+        zmed_work = grid.zmed
+    elif nz == getattr(grid, 'nz', nz) and len(grid.zmed) >= nghz + nz:
+        zmed_work = grid.zmed[nghz:nghz + nz]
+    else:
+        raise ValueError(
+            f"vx_med Z size {nz} is incompatible with grid zmed size {len(grid.zmed)} "
+            f"and active size {getattr(grid, 'nz', nz)}"
+        )
+
+    if HAS_TORCH and isinstance(vx_med, torch.Tensor):
+        if grid.coordsys.name == "SPHERICAL":
+            r = torch.as_tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
+            theta = torch.as_tensor(zmed_work, device=device, dtype=dtype).view(1, -1)
+            zone_size_x = dx * r * torch.sin(theta)
+        elif grid.coordsys.name == "CYLINDRICAL":
+            r = torch.as_tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
+            zone_size_x = dx * r
+        else:
+            zone_size_x = torch.full((ny, nz), dx, device=device, dtype=dtype)
+
+        ntilde = vx_med * dt / zone_size_x
+        nshift.copy_(torch.floor(ntilde + 0.5).to(torch.int32))
+        return nshift
+
+    if grid.coordsys.name == "SPHERICAL":
+        r = np.asarray(ymed_work).reshape(-1, 1)
+        theta = np.asarray(zmed_work).reshape(1, -1)
+        zone_size_x = dx * r * np.sin(theta)
+    elif grid.coordsys.name == "CYLINDRICAL":
+        r = np.asarray(ymed_work).reshape(-1, 1)
+        zone_size_x = dx * r
+    else:
+        zone_size_x = dx
+
+    ntilde = vx_med * dt / zone_size_x
+    nshift[...] = np.floor(ntilde + 0.5).astype(np.int32)
 
     return nshift
 
@@ -669,11 +739,13 @@ def advect_shift(
         grid: Grid object
     """
     nx, ny, nz = field.shape
+    nghx = getattr(grid, 'nghx', 0)
+    nx_active = getattr(grid, 'nx', nx - 2 * nghx)
     
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        _advect_shift_torch(field, nshift, nx, ny, nz)
+        _advect_shift_torch(field, nshift, nx, ny, nz, nghx, nx_active)
     else:
-        _advect_shift_numpy(field, nshift, nx, ny, nz)
+        _advect_shift_numpy(field, nshift, nx, ny, nz, nghx, nx_active)
 
 
 def _advect_shift_numpy(
@@ -682,6 +754,8 @@ def _advect_shift_numpy(
     nx: int,
     ny: int,
     nz: int,
+    nghx: int,
+    nx_active: int,
 ):
     """NumPy implementation of shift advection.
 
@@ -697,20 +771,17 @@ def _advect_shift_numpy(
 
     So we use np.roll(field, shift) (positive shift, NOT -shift!)
     """
-    # Create a copy for the shifted field
     field_new = field.copy()
+    x_start = nghx
+    x_stop = nghx + nx_active
 
     for j in range(ny):
         for k in range(nz):
             shift = nshift[j, k]
 
-            # Shift by rolling (periodic in X)
             if shift != 0:
-                # FARGO3D: aux[ll] = f[ll - nshift] means shift to right for positive nshift
-                # NumPy: np.roll(arr, nshift) shifts elements to the right
-                field_new[:, j, k] = np.roll(field[:, j, k], shift)
+                field_new[x_start:x_stop, j, k] = np.roll(field[x_start:x_stop, j, k], shift)
 
-    # Copy back
     np.copyto(field, field_new)
 
 
@@ -720,6 +791,8 @@ def _advect_shift_torch(
     nx: int,
     ny: int,
     nz: int,
+    nghx: int,
+    nx_active: int,
 ):
     """Optimized PyTorch implementation of shift advection for GPU.
 
@@ -740,25 +813,21 @@ def _advect_shift_torch(
     - Avoids .item() calls that cause GPU→CPU synchronization
     - Single kernel launch instead of ny*nz individual rolls
     """
-    if nx == 0 or ny == 0 or nz == 0:
+    if nx == 0 or ny == 0 or nz == 0 or nx_active <= 0:
         return
 
     # Early exit if no shifts needed
     if torch.all(nshift == 0):
         return
 
-    # Create base indices for x dimension: shape [nx, 1, 1]
-    i_idx = torch.arange(nx, device=field.device, dtype=torch.long).view(-1, 1, 1)
+    x_start = nghx
+    x_stop = nghx + nx_active
+    active = field[x_start:x_stop, :, :]
 
-    # Compute source indices for gathering:
-    # src_idx[i, j, k] = (i - nshift[j, k]) % nx
-    # nshift broadcasts from [ny, nz] to [nx, ny, nz]
-    # This is equivalent to torch.roll for each slice but fully vectorized
-    src_idx = (i_idx - nshift.long()) % nx
+    i_idx = torch.arange(nx_active, device=field.device, dtype=torch.long).view(-1, 1, 1)
+    src_idx = (i_idx - nshift.long()) % nx_active
 
-    # Gather from field along x dimension, then copy back in-place
-    # torch.gather creates a new tensor, so in-place copy is safe
-    field.copy_(torch.gather(field, 0, src_idx))
+    field[x_start:x_stop, :, :].copy_(torch.gather(active, 0, src_idx))
 
 
 @jit(nopython=True, parallel=True)
@@ -768,6 +837,8 @@ def advect_shift_kernel(
     nx: int,
     ny: int,
     nz: int,
+    nghx: int,
+    nx_active: int,
 ):
     """
     JIT-compiled kernel for shift advection.
@@ -778,19 +849,24 @@ def advect_shift_kernel(
     - Negative nshift: material moves LEFT (to lower indices)
     """
     field_new = field.copy()
+    x_start = nghx
+    x_stop = nghx + nx_active
+
+    if nx_active <= 0:
+        return
 
     for j in prange(ny):
         for k in range(nz):
             shift = nshift[j, k]
 
             if shift != 0:
-                for i in range(nx):
+                for ia in range(nx_active):
                     # FARGO3D: output[i] = input[i - nshift]
-                    i_src = (i - shift) % nx
-                    field_new[i, j, k] = field[i_src, j, k]
+                    i_src = (ia - shift) % nx_active
+                    field_new[x_start + ia, j, k] = field[x_start + i_src, j, k]
 
     # Copy back
-    for i in prange(nx):
+    for i in prange(x_start, x_stop):
         for j in range(ny):
             for k in range(nz):
                 field[i, j, k] = field_new[i, j, k]

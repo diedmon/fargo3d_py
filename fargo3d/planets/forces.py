@@ -245,12 +245,12 @@ def compute_torque(
     zp = planet.z
     
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        return _compute_torque_torch(density, grid, xp, yp, planet.mass, nx, ny, nz)
+        return _compute_torque_torch(density, grid, xp, yp, zp, planet.mass, nx, ny, nz)
     else:
-        return _compute_torque_numpy(density, grid, xp, yp, planet.mass, nx, ny, nz)
+        return _compute_torque_numpy(density, grid, xp, yp, zp, planet.mass, nx, ny, nz)
 
 
-def _compute_torque_torch(density, grid, xp, yp, planet_mass, nx, ny, nz):
+def _compute_torque_torch(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
     """
     PyTorch/GPU implementation of torque computation.
     """
@@ -287,7 +287,8 @@ def _compute_torque_torch(density, grid, xp, yp, planet_mass, nx, ny, nz):
     # Distance to planet
     dx = xmed - xp
     dy = ymed - yp
-    r3d = torch.sqrt(dx*dx + dy*dy)
+    dz = zmed - zp
+    r3d = torch.sqrt(dx*dx + dy*dy + dz*dz)
     
     # Mass in each cell
     dm = density * volumes
@@ -304,7 +305,7 @@ def _compute_torque_torch(density, grid, xp, yp, planet_mass, nx, ny, nz):
     return total_torque.item()
 
 
-def _compute_torque_numpy(density, grid, xp, yp, planet_mass, nx, ny, nz):
+def _compute_torque_numpy(density, grid, xp, yp, zp, planet_mass, nx, ny, nz):
     """
     NumPy implementation of torque computation.
     """
