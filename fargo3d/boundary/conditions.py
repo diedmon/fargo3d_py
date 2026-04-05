@@ -374,20 +374,28 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     if fluid.energy is not None:
         if energy_inner_bc == 'open':
             apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+        elif energy_inner_bc == 'symmetric':
+            apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
         elif energy_inner_bc == 'reflecting':
             apply_reflecting_y(fluid.energy.data, grid, inner=True, nghost=nghy)
 
         if energy_outer_bc == 'open':
             apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+        elif energy_outer_bc == 'symmetric':
+            apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
         elif energy_outer_bc == 'reflecting':
             apply_reflecting_y(fluid.energy.data, grid, inner=False, nghost=nghy)
 
-        if energy_zmin_bc == 'reflecting' or energy_zmin_bc == 'symmetric':
+        if energy_zmin_bc == 'symmetric':
+            apply_symmetric_z(fluid.energy.data, grid, lower=True, nghost=nghz)
+        elif energy_zmin_bc == 'reflecting':
             apply_reflecting_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         
-        if energy_zmax_bc == 'reflecting' or energy_zmax_bc == 'symmetric':
+        if energy_zmax_bc == 'symmetric':
+            apply_symmetric_z(fluid.energy.data, grid, lower=False, nghost=nghz)
+        elif energy_zmax_bc == 'reflecting':
             apply_reflecting_z(fluid.energy.data, grid, lower=False, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=False, nghost=nghz)

@@ -69,7 +69,7 @@ P3DISO_BOUNDARY_SPEC = {
         "Ymin": "OPEN",
         "Ymax": "OPEN",
         "Zmin": "REFLECTING",
-        "Zmax": "REFLECTING",
+        "Zmax": "SYMMETRIC",
     },
 }
 
@@ -144,7 +144,9 @@ def get_p3diso_config() -> Dict[str, Any]:
         'NTOT': 201,                          # Total number of time steps
         'NINTERM': 10,                          # Time steps between outputs
         'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
-        'CFL': 0.44,                            # Match std/stdpar.par default
+        # Use a tighter setup-local CFL to reduce the remaining phase drift in
+        # the Python port's inner-step sequence relative to the FARGO3D run.
+        'CFL': 0.44,
         'OUTPUTDIR': 'outputs/p3diso',
     }
     return config

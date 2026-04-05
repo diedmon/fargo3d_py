@@ -10,6 +10,7 @@ This module defines the Fluid class which handles:
 """
 
 from typing import Optional, List
+import numpy as np
 from .field import Field, Field2D
 
 
@@ -292,35 +293,35 @@ class Fluid:
     def copy_velocities_to_temp(self):
         """Copy velocities to temporary fields."""
         if self.use_gpu:
-            self.vx_temp.data = self.vx.data.clone()
-            self.vy_temp.data = self.vy.data.clone()
-            self.vz_temp.data = self.vz.data.clone()
+            self.vx_temp.data.copy_(self.vx.data)
+            self.vy_temp.data.copy_(self.vy.data)
+            self.vz_temp.data.copy_(self.vz.data)
         else:
-            self.vx_temp.data = self.vx.data.copy()
-            self.vy_temp.data = self.vy.data.copy()
-            self.vz_temp.data = self.vz.data.copy()
+            np.copyto(self.vx_temp.data, self.vx.data)
+            np.copyto(self.vy_temp.data, self.vy.data)
+            np.copyto(self.vz_temp.data, self.vz.data)
     
     def copy_velocities_from_temp(self):
         """Copy velocities from temporary fields."""
         if self.use_gpu:
-            self.vx.data = self.vx_temp.data.clone()
-            self.vy.data = self.vy_temp.data.clone()
-            self.vz.data = self.vz_temp.data.clone()
+            self.vx.data.copy_(self.vx_temp.data)
+            self.vy.data.copy_(self.vy_temp.data)
+            self.vz.data.copy_(self.vz_temp.data)
         else:
-            self.vx.data = self.vx_temp.data.copy()
-            self.vy.data = self.vy_temp.data.copy()
-            self.vz.data = self.vz_temp.data.copy()
+            np.copyto(self.vx.data, self.vx_temp.data)
+            np.copyto(self.vy.data, self.vy_temp.data)
+            np.copyto(self.vz.data, self.vz_temp.data)
     
     def copy_velocities_to_half(self):
         """Copy velocities to half-step fields."""
         if self.use_gpu:
-            self.vx_half.data = self.vx.data.clone()
-            self.vy_half.data = self.vy.data.clone()
-            self.vz_half.data = self.vz.data.clone()
+            self.vx_half.data.copy_(self.vx.data)
+            self.vy_half.data.copy_(self.vy.data)
+            self.vz_half.data.copy_(self.vz.data)
         else:
-            self.vx_half.data = self.vx.data.copy()
-            self.vy_half.data = self.vy.data.copy()
-            self.vz_half.data = self.vz.data.copy()
+            np.copyto(self.vx_half.data, self.vx.data)
+            np.copyto(self.vy_half.data, self.vy.data)
+            np.copyto(self.vz_half.data, self.vz.data)
     
     def is_gas(self) -> bool:
         """Check if this is a gas fluid."""

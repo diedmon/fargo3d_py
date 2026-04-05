@@ -912,13 +912,25 @@ def substep2_b(fluid: 'Fluid', grid: 'Grid', dt: float):
         grid: Grid object
         dt: Time step
     """
-    vx = fluid.vx.data
-    vy = fluid.vy.data
-    vz = fluid.vz.data
-    vx_temp = fluid.vx_temp.data
-    vy_temp = fluid.vy_temp.data
-    vz_temp = fluid.vz_temp.data
+    original_vx = fluid.vx.data
+    original_vy = fluid.vy.data
+    original_vz = fluid.vz.data
+    original_vx_temp = fluid.vx_temp.data
+    original_vy_temp = fluid.vy_temp.data
+    original_vz_temp = fluid.vz_temp.data
+
+    vx = original_vx
+    vy = original_vy
+    vz = original_vz
+    vx_temp = original_vx_temp
+    vy_temp = original_vy_temp
+    vz_temp = original_vz_temp
     rho = fluid.density.data
+
+    outputs_are_torch = HAS_TORCH and all(
+        torch.is_tensor(arr)
+        for arr in (original_vx, original_vy, original_vz, original_vx_temp, original_vy_temp, original_vz_temp)
+    )
     
     # Ensure tensors
     if not torch.is_tensor(vx):
@@ -1127,6 +1139,14 @@ def substep2_b(fluid: 'Fluid', grid: 'Grid', dt: float):
             vx[:] = vx_temp_a
             vy[:] = vy_temp_a
             vz[:] = vz_temp_a
+
+    if not outputs_are_torch:
+        np.copyto(original_vx_temp, vx_temp.detach().cpu().numpy())
+        np.copyto(original_vy_temp, vy_temp.detach().cpu().numpy())
+        np.copyto(original_vz_temp, vz_temp.detach().cpu().numpy())
+        np.copyto(original_vx, vx.detach().cpu().numpy())
+        np.copyto(original_vy, vy.detach().cpu().numpy())
+        np.copyto(original_vz, vz.detach().cpu().numpy())
 
 
 def substep3(fluid: 'Fluid', grid: 'Grid', dt: float, gamma: float):

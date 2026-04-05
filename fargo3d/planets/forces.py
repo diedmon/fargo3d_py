@@ -68,15 +68,10 @@ def compute_disk_planet_forces(
     reference_radius = 1.0 if params is None else params.get("R0", 1.0)
     star_mass = 1.0 if params is None else params.get("MSTAR", 1.0)
     hill_cut_enabled = False if params is None else bool(params.get("HILLCUT", False))
-    setup_name = "" if params is None else str(params.get("SETUP", "")).lower()
     if params is None:
         halfdisk_enabled = False
     else:
-        halfdisk_param = params.get("HALFDISK", None)
-        if halfdisk_param is None:
-            halfdisk_enabled = setup_name in {"p3diso", "p3diso_test"}
-        else:
-            halfdisk_enabled = bool(halfdisk_param)
+        halfdisk_enabled = bool(params.get("HALFDISK", False))
 
     for planet in planetary_system.planets:
         # Planet position
