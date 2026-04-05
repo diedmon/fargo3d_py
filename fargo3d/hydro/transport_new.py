@@ -66,8 +66,16 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
         dens_star = _vanleer_z_b(rho_old, slope, vz, zone_size_z, dt)
         
         # Transport ALL momentum fields
-        for field in [fluid.mmx.data, fluid.mpx.data, fluid.mmy.data, fluid.mpy.data, 
-                      fluid.mmz.data, fluid.mpz.data]:
+        # Match FARGO3D transport.c ordering exactly:
+        # Mpx, Mmx, Mpy, Mmy, Mpz, Mmz
+        for field in [
+            fluid.mpx.data,
+            fluid.mmx.data,
+            fluid.mpy.data,
+            fluid.mmy.data,
+            fluid.mpz.data,
+            fluid.mmz.data,
+        ]:
             div_rho = field / (rho_old + 1e-30)
             slope = _vanleer_z_a(div_rho, zone_size_z)
             qs = _vanleer_z_b(div_rho, slope, vz, zone_size_z, dt)
@@ -193,8 +201,16 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
         dens_star = _vanleer_y_b(rho_old, slope, vy, zone_size_y, dt)
         
         # Transport ALL momentum fields
-        for field in [fluid.mmx.data, fluid.mpx.data, fluid.mmy.data, fluid.mpy.data,
-                      fluid.mmz.data, fluid.mpz.data]:
+        # Match FARGO3D transport.c ordering exactly:
+        # Mpx, Mmx, Mpy, Mmy, Mpz, Mmz
+        for field in [
+            fluid.mpx.data,
+            fluid.mmx.data,
+            fluid.mpy.data,
+            fluid.mmy.data,
+            fluid.mpz.data,
+            fluid.mmz.data,
+        ]:
             div_rho = field / (rho_old + 1e-30)
             slope = _vanleer_y_a(div_rho, zone_size_y)
             qs = _vanleer_y_b(div_rho, slope, vy, zone_size_y, dt)
@@ -302,12 +318,12 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, i
         rho_old = rho.clone()
         dens_star = _compute_x_vanleer_interface_states_gpu(rho_old, vx_adv, grid, dt)
 
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_vanleer_gpu(fluid.mpx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_vanleer_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_vanleer_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_vanleer_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_vanleer_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_vanleer_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
         if fluid.energy is not None and not isothermal:
             _transport_field_x_quantity_vanleer_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
 
@@ -319,12 +335,12 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, i
         dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / grid.nx
         _transport_field_x_cpu(fluid.density.data, vx_adv, dx, dt)
         fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        _transport_field_x_cpu(fluid.mmx.data, vx_adv, dx, dt)
         _transport_field_x_cpu(fluid.mpx.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmy.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmx.data, vx_adv, dx, dt)
         _transport_field_x_cpu(fluid.mpy.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmy.data, vx_adv, dx, dt)
         _transport_field_x_cpu(fluid.mpz.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
         if fluid.energy is not None and not isothermal:
             _transport_field_x_cpu(fluid.energy.data, vx_adv, dx, dt)
 
@@ -475,12 +491,12 @@ def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=Non
         rho_old = rho.clone()
         dens_star = _compute_x_ppa_interface_states_gpu(rho_old, vx_adv, grid, dt)
 
-        _transport_field_x_quantity_ppa_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_ppa_gpu(fluid.mpx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_ppa_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_ppa_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_ppa_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
         _transport_field_x_quantity_ppa_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
+        _transport_field_x_quantity_ppa_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
         if fluid.energy is not None and not isothermal:
             _transport_field_x_quantity_ppa_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
 

@@ -351,7 +351,7 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
 
     # Y boundaries for VZ
     if vz_inner_bc == 'symmetric':
-        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+        apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'reflecting':
@@ -360,7 +360,7 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
 
     if vz_outer_bc == 'symmetric':
-        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+        apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     elif vz_outer_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     elif vz_outer_bc == 'reflecting':
@@ -517,11 +517,6 @@ def apply_keplerian_3d_sph_dens_rad(
         r0 = 1.0
     sigma0 = params.get('SIGMA0', 6.3661977237e-4)
     
-    # Precompute constants
-    xi = sigma_slope + 1.0 + flaring_index
-    beta = 1.0 - 2.0 * flaring_index
-    rho_base = sigma0 / np.sqrt(2.0 * np.pi) / (r0 * aspect_ratio)
-    
     # Build full coordinate arrays
     # After ghost cell fix: grid.ymed and grid.zmed already include ghost cells on both sides
     ymed_grid = grid.ymed
@@ -551,18 +546,16 @@ def apply_keplerian_3d_sph_dens_rad(
         zmed_full = np.concatenate([zmed_full, [zmed_full[-1]] * (nz - len(zmed_full))])
     
     if HAS_TORCH and isinstance(density, torch.Tensor):
-        # FARGO3D-style extrapolation from active cells to ghost cells
-        # Full implementation of KEPLERIAN3DSPHDENSRAD boundary condition
+        # Match std/boundaries.txt exactly:
+        # ds * (r_act/r_gh)^(SIGMASLOPE+FLARINGINDEX+1) * exp(...)
         device = density.device
         dtype = density.dtype
         
         # Convert coordinates to tensors on GPU
         ymed_t = torch.tensor(ymed_full, device=device, dtype=dtype)
         zmed_t = torch.tensor(zmed_full, device=device, dtype=dtype)
-        
-        # Precompute constants
-        xi = sigma_slope + 1.0 + flaring_index
-        beta = 1.0 - 2.0 * flaring_index
+        cos2_theta = torch.cos(zmed_t) ** 2
+        slope_power = sigma_slope + flaring_index + 1.0
         
         if inner:
             # Inner boundary: extrapolate from first active cell (j=nghy) to ghost cells (j=0..nghy-1)
@@ -576,42 +569,10 @@ def apply_keplerian_3d_sph_dens_rad(
             j_ghost = torch.arange(nghy, device=device, dtype=torch.long)
             r_gh = ymed_t[j_ghost]  # [nghost]
             
-            # FARGO3D KEPLERIAN3DSPHDENSRAD formula:
-            # rho_gh = rho_act * pow(r_act/r_gh, xi) * exp(vertical_correction)
-            # where vertical_correction accounts for the change in vertical structure
-            
-            # Radial factor: pow(r_act/r_gh, xi)
-            radial_factor = (r_act / r_gh) ** xi  # [nghost]
-            
-            # Vertical structure correction
-            # h(r) = aspect_ratio * (r/r0)^flaring_index
-            h_act = aspect_ratio * (r_act / r0) ** flaring_index
-            h_gh = aspect_ratio * (r_gh / r0) ** flaring_index  # [nghost]
-            
-            # Compute vertical correction for each z
-            theta = zmed_t  # [nz]
-            sin_theta = torch.sin(theta)  # [nz]
-            cos_theta = torch.cos(theta)  # [nz]
-            
-            # Vertical correction term from FARGO3D formula:
-            # exp(-cos^2(theta)/(aspect_ratio^2) * (1 - r_gh/(0.5*(r_act+r_gh))) * 
-            #     flaring_index * (0.5*(r_gh+r_gh)/r0)^(-2*flaring_index-1))
-            
-            # Simplified: the key is that density increases as r decreases (inner boundary)
-            # We use the ratio of scale heights to correct the vertical profile
-            h_ratio = (h_gh / h_act) ** 2  # [nghost]
-            
-            # Compute vertical scaling factor
-            # This accounts for the fact that the disk is thinner at smaller radii
-            cos2_theta = cos_theta ** 2  # [nz]
-            
-            # Exponential factor for each ghost cell and z
-            # exp_factor = -cos^2(theta) / h_gh^2 * radial_correction
+            radial_factor = (r_act / r_gh) ** slope_power
             r_avg = 0.5 * (r_act + r_gh)  # [nghost]
             radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)  # [nghost]
-            
-            # Combine: [nghost] * [nz] -> [nghost, nz]
-            exp_factor = -cos2_theta.unsqueeze(0) / (h_gh.unsqueeze(-1) ** 2) * radial_corr.unsqueeze(-1)  # [nghost, nz]
+            exp_factor = -cos2_theta.unsqueeze(0) / (aspect_ratio * aspect_ratio) * radial_corr.unsqueeze(-1)  # [nghost, nz]
             exp_factor = torch.clamp(exp_factor, -700, 700)  # Clamp to avoid overflow
             vertical_factor = torch.exp(exp_factor)  # [nghost, nz]
             
@@ -637,22 +598,10 @@ def apply_keplerian_3d_sph_dens_rad(
             j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
             r_gh = ymed_t[j_ghost]
             
-            # Radial factor
-            radial_factor = (r_act / r_gh) ** xi
-            
-            # Vertical structure (simplified for outer boundary)
-            h_act = aspect_ratio * (r_act / r0) ** flaring_index
-            h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
-            
-            theta = zmed_t
-            sin_theta = torch.sin(theta)
-            cos_theta = torch.cos(theta)
-            
+            radial_factor = (r_act / r_gh) ** slope_power
             r_avg = 0.5 * (r_act + r_gh)
             radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
-            
-            cos2_theta = cos_theta ** 2
-            exp_factor = -cos2_theta.unsqueeze(0) / (h_gh.unsqueeze(-1) ** 2) * radial_corr.unsqueeze(-1)
+            exp_factor = -cos2_theta.unsqueeze(0) / (aspect_ratio * aspect_ratio) * radial_corr.unsqueeze(-1)
             exp_factor = torch.clamp(exp_factor, -700, 700)
             vertical_factor = torch.exp(exp_factor)
             
@@ -663,8 +612,9 @@ def apply_keplerian_3d_sph_dens_rad(
             # Assign to ghost cells
             density[:, j_start:ny, :] = rho_gh
     else:
-        # CPU implementation with vectorization
+        # CPU implementation matching std/boundaries.txt exactly.
         import math
+        slope_power = sigma_slope + flaring_index + 1.0
         
         if inner:
             jact = nghy
@@ -674,22 +624,16 @@ def apply_keplerian_3d_sph_dens_rad(
                 r_gh = ymed_full[j]
                 if r_gh <= 0 or r_act <= 0:
                     continue
-                
-                h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
+                radial_factor = (r_act / r_gh) ** slope_power
+                r_avg = 0.5 * (r_act + r_gh)
+                radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
                 
                 for i in range(nx):
                     for k in range(nz):
                         theta = zmed_full[k]
-                        sin_theta = math.sin(theta)
-                        
-                        # Full FARGO3D density formula
-                        rho_gh = rho_base * (r_gh / r0) ** (-xi)
-                        rho_gh *= sin_theta ** (-xi - beta)
-                        
-                        sin_theta_inv = sin_theta ** (-2.0 * flaring_index)
-                        exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h_gh * h_gh)
+                        exp_factor = -(math.cos(theta) ** 2) / (aspect_ratio * aspect_ratio) * radial_corr
                         exp_factor = max(min(exp_factor, 700), -700)  # Clamp
-                        rho_gh *= math.exp(exp_factor)
+                        rho_gh = density[i, jact, k] * radial_factor * math.exp(exp_factor)
                         
                         # Floor
                         rho_gh = max(rho_gh, 1e-11)
@@ -703,21 +647,16 @@ def apply_keplerian_3d_sph_dens_rad(
                 r_gh = ymed_full[j] if j < len(ymed_full) else ymed_full[-1]
                 if r_gh <= 0 or r_act <= 0:
                     continue
-                
-                h_gh = aspect_ratio * (r_gh / r0) ** flaring_index
+                radial_factor = (r_act / r_gh) ** slope_power
+                r_avg = 0.5 * (r_act + r_gh)
+                radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
                 
                 for i in range(nx):
                     for k in range(nz):
                         theta = zmed_full[k]
-                        sin_theta = math.sin(theta)
-                        
-                        rho_gh = rho_base * (r_gh / r0) ** (-xi)
-                        rho_gh *= sin_theta ** (-xi - beta)
-                        
-                        sin_theta_inv = sin_theta ** (-2.0 * flaring_index)
-                        exp_factor = (1.0 - sin_theta_inv) / (2.0 * flaring_index * h_gh * h_gh)
+                        exp_factor = -(math.cos(theta) ** 2) / (aspect_ratio * aspect_ratio) * radial_corr
                         exp_factor = max(min(exp_factor, 700), -700)
-                        rho_gh *= math.exp(exp_factor)
+                        rho_gh = density[i, jact, k] * radial_factor * math.exp(exp_factor)
                         
                         rho_gh = max(rho_gh, 1e-11)
                         
@@ -793,13 +732,14 @@ def apply_keplerian_3d_sph_dens_col(
         theta_gh = zmed_t[k_ghost]  # [nghost]
         theta_act = zmed_t[kact]    # scalar
         
-        # Compute h(r) for all radii: h = aspect_ratio * (r/r0)^flaring_index
-        h = aspect_ratio * (ymed_t / r0) ** flaring_index  # [ny]
-        
-        # Compute exponent: FLARINGINDEX - 2 - SIGMASLOPE + 1/h^2 * (r/R0)^(-2*FLARINGINDEX)
-        # [ny]
-        exponent = flaring_index - 2.0 - sigma_slope + \
-                   (1.0 / (h * h)) * (ymed_t / r0) ** (-2.0 * flaring_index)
+        # Match std/boundaries.txt exactly:
+        # FLARINGINDEX - 2 - SIGMASLOPE + 1/(ASPECTRATIO^2) * (r/R0)^(-2*FLARINGINDEX)
+        exponent = (
+            flaring_index
+            - 2.0
+            - sigma_slope
+            + (1.0 / (aspect_ratio * aspect_ratio)) * (ymed_t / r0) ** (-2.0 * flaring_index)
+        )
         
         # Compute sin ratio: sin(theta_gh) / sin(theta_act)
         # [nghost]
@@ -832,10 +772,13 @@ def apply_keplerian_3d_sph_dens_col(
         # CPU implementation
         import math
         
-        # Compute exponent: FLARINGINDEX - 2 - SIGMASLOPE + 1/h^2 * (r/R0)^(-2*FLARINGINDEX)
         def get_exponent(r):
-            h = aspect_ratio * (r / r0) ** flaring_index
-            return flaring_index - 2.0 - sigma_slope + 1.0 / (h * h) * (r / r0) ** (-2.0 * flaring_index)
+            return (
+                flaring_index
+                - 2.0
+                - sigma_slope
+                + 1.0 / (aspect_ratio * aspect_ratio) * (r / r0) ** (-2.0 * flaring_index)
+            )
         
         if has_ghost_cells:
             if lower:
@@ -1749,7 +1692,10 @@ def apply_symmetric_z(
     Apply symmetric boundary conditions in Z direction for centered fields.
     FULLY VECTORIZED for GPU!
 
-    Mirror centered values layer-by-layer across the boundary face.
+    Copy the nearest active centered value into the ghost layers.
+
+    This matches std/boundaries.txt:
+    `SYMMETRIC: Centered: |a|a|`
     """
     nx, ny, nz = field.shape
     nghz = getattr(grid, 'nghz', nghost)
@@ -1757,51 +1703,41 @@ def apply_symmetric_z(
     has_ghost_cells = nz > grid_nz
 
     if HAS_TORCH and isinstance(field, torch.Tensor):
-        # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
             if lower:
-                k_indices = torch.arange(nghz, device=field.device)
-                src_indices = 2 * nghz - 1 - k_indices
-                field[:, :, :nghz] = field[:, :, src_indices]
+                source = field[:, :, nghz:nghz+1]
+                field[:, :, :nghz] = source.expand(nx, ny, nghz)
             else:
                 k_start = nghz + grid_nz
-                k_indices = torch.arange(k_start, nz, device=field.device)
-                src_indices = 2 * (k_start - 1) - k_indices + 1
-                src_indices = torch.clamp(src_indices, 0, nz - 1)
-                field[:, :, k_start:nz] = field[:, :, src_indices]
+                if k_start < nz:
+                    source = field[:, :, k_start - 1:k_start]
+                    field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
         else:
             if lower:
-                k_indices = torch.arange(nghost, device=field.device)
-                src_indices = 2 * nghost - 1 - k_indices
-                field[:, :, :nghost] = field[:, :, src_indices]
+                source = field[:, :, nghost:nghost+1]
+                field[:, :, :nghost] = source.expand(nx, ny, nghost)
             else:
                 k_start = nz - nghost
-                k_indices = torch.arange(k_start, nz, device=field.device)
-                src_indices = 2 * (k_start - 1) - k_indices + 1
-                src_indices = torch.clamp(src_indices, 0, nz - 1)
-                field[:, :, k_start:nz] = field[:, :, src_indices]
+                if k_start < nz:
+                    source = field[:, :, k_start - 1:k_start]
+                    field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
     else:
-        # CPU implementation
         if has_ghost_cells:
             if lower:
                 for k in range(nghz):
-                    k_src = 2 * nghz - 1 - k
-                    field[:, :, k] = field[:, :, k_src]
+                    field[:, :, k] = field[:, :, nghz]
             else:
                 k_start = nghz + grid_nz
                 for k in range(k_start, nz):
-                    k_src = 2 * (k_start - 1) - k + 1
-                    field[:, :, k] = field[:, :, k_src]
+                    field[:, :, k] = field[:, :, k_start - 1]
         else:
             if lower:
                 for k in range(nghost):
-                    k_src = 2 * nghost - 1 - k
-                    field[:, :, k] = field[:, :, k_src]
+                    field[:, :, k] = field[:, :, nghost]
             else:
                 k_start = nz - nghost
                 for k in range(k_start, nz):
-                    k_src = 2 * (k_start - 1) - k + 1
-                    field[:, :, k] = field[:, :, k_src]
+                    field[:, :, k] = field[:, :, k_start - 1]
 
 
 def apply_open_boundary_gpu(field, nghost, nx, ny, nz, inner):

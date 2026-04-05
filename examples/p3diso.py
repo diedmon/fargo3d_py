@@ -118,6 +118,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         'OMEGAFRAME': 1.0,                      # Frame rotation rate
         'FRAME': 'F',                           # Frame type (F=Fixed)
         'INDIRECTTERM': False,                  # Include indirect term
+        'HALFDISK': True,                       # Match -DHALFDISK from p3diso.opt
         
         # Stockholm damping.
         # These values are inherited by FARGO3D from std/stdpar.par because

@@ -179,11 +179,13 @@ class Sources:
         elif self.G > 0 and self.MSTAR > 0:
             # Compute simple stellar potential: Phi = -G*M/r
             # This is used if no external potential is provided
-            import torch
-            if torch.is_tensor(fluid.density.data):
+            if HAS_TORCH and torch.is_tensor(fluid.density.data):
                 device = fluid.density.data.device
                 dtype = fluid.density.data.dtype
-                r = torch.tensor(self.grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+                r = torch.as_tensor(self.grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+                potential = -self.G * self.MSTAR / r
+            else:
+                r = np.asarray(self.grid.ymed, dtype=np.float64).reshape(1, -1, 1)
                 potential = -self.G * self.MSTAR / r
         
         # X direction - FARGO3D: ONLY pressure gradient, NO geometric terms
@@ -280,7 +282,22 @@ def substep1_x(
         omega_frame: Frame rotation rate (unused in FARGO3D's substep1_x)
         pressure: Pressure field (optional)
     """
-    if HAS_TORCH and isinstance(vx, torch.Tensor):
+    original_vx_temp = vx_temp
+    output_is_torch = HAS_TORCH and isinstance(vx_temp, torch.Tensor)
+    using_torch_path = HAS_TORCH and (
+        isinstance(vx, torch.Tensor) or isinstance(vx_temp, torch.Tensor)
+    )
+
+    if using_torch_path:
+        if not torch.is_tensor(vx):
+            vx = torch.tensor(vx, dtype=torch.float64)
+        if not torch.is_tensor(vx_temp):
+            vx_temp = torch.tensor(vx_temp, dtype=torch.float64)
+        if not torch.is_tensor(density):
+            density = torch.tensor(density, device=vx.device, dtype=vx.dtype)
+        if pressure is not None and not torch.is_tensor(pressure):
+            pressure = torch.tensor(pressure, device=vx.device, dtype=vx.dtype)
+
         device = vx.device
         dtype = vx.dtype
 
@@ -361,6 +378,8 @@ def substep1_x(
                 vx_temp_active -= dt * dp_dx / rho_avg
             else:
                 vx_temp -= dt * dp_dx / rho_avg
+        if not output_is_torch:
+            np.copyto(original_vx_temp, vx_temp.detach().cpu().numpy())
     else:
         # CPU fallback - just copy vx to vx_temp (pressure gradient optional)
         vx_temp[:] = vx
@@ -408,6 +427,9 @@ def substep1_y(
         pressure: Pressure field (optional)
         potential: Gravitational potential field (optional)
     """
+    original_vy_temp = vy_temp
+    output_is_torch = HAS_TORCH and isinstance(vy_temp, torch.Tensor)
+
     if not torch.is_tensor(vx):
         vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
@@ -493,11 +515,11 @@ def substep1_y(
             vy_temp_a -= dt * (potential_a - pot_left) / dy_3d
 
     elif grid.coordsys.name == "SPHERICAL":
-        # FARGO3D substep1_y.c lines 147-244 use the full staggered field, not
-        # active-cell-only slices. This is critical to preserve the spherical
-        # hydrostatic balance of p3diso.
+        # Match substep1_y.c, but do it with batched Torch ops on the full
+        # staggered mesh to avoid the slow Python j/k loops on GPU.
         density_full = density if torch.is_tensor(density) else torch.tensor(density, device=device, dtype=dtype)
         vx_full = vx if torch.is_tensor(vx) else torch.tensor(vx, device=device, dtype=dtype)
+        vy_full = vy if torch.is_tensor(vy) else torch.tensor(vy, device=device, dtype=dtype)
         vz_full = vz if torch.is_tensor(vz) else torch.tensor(vz, device=device, dtype=dtype)
         vy_temp_full = vy_temp
         pressure_full = None if pressure is None else (pressure if torch.is_tensor(pressure) else torch.tensor(pressure, device=device, dtype=dtype))
@@ -507,57 +529,58 @@ def substep1_y(
         if potential_full is not None and potential_full.shape != density_full.shape:
             potential_full = potential_full.expand_as(density_full)
 
-        ymed_full = torch.tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
-        zmed_full = torch.tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
-        ymin_full = torch.tensor(grid.ymin, device=device, dtype=dtype).view(1, -1, 1)
-        dy_full = ymin_full[:, 1:, :] - ymin_full[:, :-1, :]
+        nx_full, ny_full, nz_full = density_full.shape
+        nghx = getattr(grid, "nghx", 0)
 
-        j_slice = slice(1, -1)
-        k_slice = slice(1, -1)
-        vx_xp = torch.roll(vx_full, -1, dims=0)
+        vy_temp_full.copy_(vy_full)
+        if nghx > 0:
+            x_slice = slice(1, nx_full - 1)
+            vx_xp_cur = vx_full[2:, 1:-1, 1:-1]
+            vx_xp_ym = vx_full[2:, :-2, 1:-1]
+        else:
+            x_slice = slice(None)
+            vx_xp = torch.roll(vx_full, -1, dims=0)
+            vx_xp_cur = vx_xp[:, 1:-1, 1:-1]
+            vx_xp_ym = vx_xp[:, :-2, 1:-1]
 
-        rho_cur = density_full[:, j_slice, k_slice]
-        rho_ym = density_full[:, :-2, k_slice]
-        dy_cur = dy_full[:, 1:-1, :]
-        dy_prev = dy_full[:, :-2, :]
-        
-        # FARGO3D line 147: dtOVERrhom = 2.0*dt/(rho[j]*dy[j]+rho[j-1]*dy[j-1])*(ymed[j]-ymed[j-1])
-        dymed = ymed_full[:, 1:-1, :] - ymed_full[:, :-2, :]  # (1, 84, 1)
+        rho_cur = density_full[x_slice, 1:-1, 1:-1]
+        rho_ym = density_full[x_slice, :-2, 1:-1]
+
+        dymed = torch.as_tensor(grid.ymed[1:-1] - grid.ymed[:-2], device=device, dtype=dtype).view(1, -1, 1)
+        dy_cur = torch.as_tensor(grid.ymin[2:-1] - grid.ymin[1:-2], device=device, dtype=dtype).view(1, -1, 1)
+        dy_prev = torch.as_tensor(grid.ymin[1:-2] - grid.ymin[:-3], device=device, dtype=dtype).view(1, -1, 1)
+        ymin_cur = torch.as_tensor(grid.ymin[1:-2], device=device, dtype=dtype).view(1, -1, 1)
+        sin_zmed = torch.as_tensor(np.sin(grid.zmed[1:-1]), device=device, dtype=dtype).view(1, 1, -1)
+
         dt_over_rhom = 2.0 * dt / (rho_cur * dy_cur + rho_ym * dy_prev + 1e-30) * dymed
 
-        # STEP 1: Pressure gradient (FARGO3D line 150)
+        vy_target = vy_temp_full[x_slice, 1:-1, 1:-1]
+
         if pressure_full is not None:
-            vy_temp_full[:, j_slice, k_slice] -= dt_over_rhom * (
-                pressure_full[:, j_slice, k_slice] - pressure_full[:, :-2, k_slice]
-            ) / dymed  # cancel dymed from dt_over_rhom
+            p_cur = pressure_full[x_slice, 1:-1, 1:-1]
+            p_ym = pressure_full[x_slice, :-2, 1:-1]
+            vy_target -= dt_over_rhom * (p_cur - p_ym) / dymed
 
-        # STEP 2: Geometric terms (FARGO3D lines 213-217)
-        vphi = 0.25 * (
-            vx_full[:, j_slice, k_slice]
-            + vx_xp[:, j_slice, k_slice]
-            + vx_full[:, :-2, k_slice]
-            + vx_xp[:, :-2, k_slice]
-        )
-        # FARGO3D line 215: vphi += ymin(j)*sin(zmed(k))*OMEGAFRAME
-        vphi = vphi + ymin_full[:, 1:-2, :] * torch.sin(zmed_full[:, :, 1:-1]) * omega_frame
+        vx_cur = vx_full[x_slice, 1:-1, 1:-1]
+        vx_ym = vx_full[x_slice, :-2, 1:-1]
+        vphi = 0.25 * (vx_cur + vx_xp_cur + vx_ym + vx_xp_ym)
+        vphi = vphi + ymin_cur * sin_zmed * omega_frame
 
-        vzz = 0.25 * (
-            vz_full[:, j_slice, k_slice]
-            + vz_full[:, j_slice, 2:]
-            + vz_full[:, :-2, k_slice]
-            + vz_full[:, :-2, 2:]
-        )
-        # FARGO3D line 217: vy_temp[ll] += (vphi*vphi + vzz*vzz)/ymin(j)*dt
-        vy_temp_full[:, j_slice, k_slice] += dt * (
-            vphi * vphi + vzz * vzz
-        ) / ymin_full[:, 1:-2, :]
+        vz_cur = vz_full[x_slice, 1:-1, 1:-1]
+        vz_zp = vz_full[x_slice, 1:-1, 2:]
+        vz_ym = vz_full[x_slice, :-2, 1:-1]
+        vz_ym_zp = vz_full[x_slice, :-2, 2:]
+        vzz = 0.25 * (vz_cur + vz_zp + vz_ym + vz_ym_zp)
 
-        # STEP 3: Potential gradient (FARGO3D line 243)
+        vy_target += dt * (vphi * vphi + vzz * vzz) / ymin_cur
+
         if potential_full is not None:
-            vy_temp_full[:, j_slice, k_slice] -= dt * (
-                potential_full[:, j_slice, k_slice] - potential_full[:, :-2, k_slice]
-            ) / (dymed + 1e-30)
+            pot_cur = potential_full[x_slice, 1:-1, 1:-1]
+            pot_ym = potential_full[x_slice, :-2, 1:-1]
+            vy_target -= (pot_cur - pot_ym) * dt / dymed
 
+        if not output_is_torch:
+            np.copyto(original_vy_temp, vy_temp.detach().cpu().numpy())
         return
 
     else:
@@ -588,6 +611,9 @@ def substep1_y(
     # Copy active results back to full field if needed
     if has_ghost:
         _put_back_active_cells(vy_temp, vy_temp_a, grid, slices)
+
+    if not output_is_torch:
+        np.copyto(original_vy_temp, vy_temp.detach().cpu().numpy())
 
 
 def substep1_z(
@@ -631,6 +657,9 @@ def substep1_z(
         potential: Gravitational potential field (optional)
         omega_frame: Frame rotation rate (default 0.0)
     """
+    original_vz_temp = vz_temp
+    output_is_torch = HAS_TORCH and isinstance(vz_temp, torch.Tensor)
+
     if not torch.is_tensor(vx):
         vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
@@ -728,6 +757,8 @@ def substep1_z(
                 potential_full[:, j_slice, k_slice] - potential_full[:, j_slice, :-2]
             ) / (ymed_cur * dz_med)
 
+        if not output_is_torch:
+            np.copyto(original_vz_temp, vz_temp.detach().cpu().numpy())
         return
 
     elif grid.coordsys.name == "CYLINDRICAL":
@@ -785,6 +816,9 @@ def substep1_z(
     # Copy active results back to full field if needed
     if has_ghost:
         _put_back_active_cells(vz_temp, vz_temp_a, grid, slices)
+
+    if not output_is_torch:
+        np.copyto(original_vz_temp, vz_temp.detach().cpu().numpy())
 
 
 def substep2_a(fluid: 'Fluid', grid: 'Grid', dt: float):
