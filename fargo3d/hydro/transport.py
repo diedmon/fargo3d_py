@@ -1555,126 +1555,54 @@ def _get_full_zmed(grid, device, dtype):
 
 def _compute_zone_sizes_full(grid):
     """Compute zone sizes for full field including ghost cells."""
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
-    ny = grid.ny
-    nz = grid.nz
-    
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     dtype = torch.float64
-    
-    # Get active zone sizes
-    ymed_active = grid.ymed[nghy:nghy + ny]
-    zmed_active = grid.zmed[nghz:nghz + nz]
-    
-    # Compute active zone sizes
-    if hasattr(grid, 'ymin') and len(grid.ymin) > ny:
-        ymin_active = grid.ymin[nghy:nghy + ny + 1]
-        zone_size_y_active_np = (ymin_active[1:] - ymin_active[:-1]).reshape(1, -1, 1)
-        zone_size_y_active = torch.tensor(zone_size_y_active_np, device=device, dtype=dtype)
-    else:
-        dy = (ymed_active[-1] - ymed_active[0]) / max(len(ymed_active) - 1, 1)
-        zone_size_y_active = torch.ones((1, ny, 1), device=device, dtype=dtype) * dy
-    
-    if hasattr(grid, 'zmin') and len(grid.zmin) > nz:
-        zmin_active = grid.zmin[nghz:nghz + nz + 1]
-        zone_size_z_active_np = (zmin_active[1:] - zmin_active[:-1]).reshape(1, 1, -1)
-        zone_size_z_active = torch.tensor(zone_size_z_active_np, device=device, dtype=dtype)
-    else:
-        dz = (zmed_active[-1] - zmed_active[0]) / max(len(zmed_active) - 1, 1)
-        zone_size_z_active = torch.ones((1, 1, nz), device=device, dtype=dtype) * dz
-    
-    # Extend to ghost cells
-    # For Y: use same size as boundary active cell
-    zone_size_y = torch.zeros((1, ny + 2*nghy, 1), device=device, dtype=dtype)
-    zone_size_y[:, nghy:nghy+ny, :] = zone_size_y_active
-    # Ghost cells
-    zone_size_y[:, :nghy, :] = zone_size_y_active[:, 0:1, :]
-    zone_size_y[:, nghy+ny:, :] = zone_size_y_active[:, -1:, :]
-    
-    # For Z: use same size as boundary active cell
-    zone_size_z = torch.zeros((1, 1, nz + 2*nghz), device=device, dtype=dtype)
-    zone_size_z[:, :, nghz:nghz+nz] = zone_size_z_active
-    # Ghost cells
-    zone_size_z[:, :, :nghz] = zone_size_z_active[:, :, 0:1]
-    zone_size_z[:, :, nghz+nz:] = zone_size_z_active[:, :, -1:]
-    
-    ny_tot = ny + 2 * nghy
-    nz_tot = nz + 2 * nghz
-    dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / max(grid.nx, 1)
+
+    dx_full = torch.as_tensor(grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
+    dy_full = torch.as_tensor(grid.dy, device=device, dtype=dtype).view(1, -1, 1)
+    dz_full = torch.as_tensor(grid.dz, device=device, dtype=dtype).view(1, 1, -1)
 
     if grid.coordsys.name == "SPHERICAL":
-        ymed_full = _get_full_ymed(grid, device, dtype)
-        zmed_full = _get_full_zmed(grid, device, dtype)
-        zone_size_x = dx * ymed_full.expand(1, ny_tot, nz_tot) * torch.sin(zmed_full.expand(1, ny_tot, nz_tot))
+        ymed_full = torch.as_tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+        zmed_full = torch.as_tensor(grid.zmed, device=device, dtype=dtype).view(1, 1, -1)
+        zone_size_x = dx_full * ymed_full * torch.sin(zmed_full)
+        zone_size_y = dy_full
+        zone_size_z = dz_full * ymed_full
     elif grid.coordsys.name == "CYLINDRICAL":
-        ymed_full = _get_full_ymed(grid, device, dtype)
-        zone_size_x = dx * ymed_full.expand(1, ny_tot, nz_tot)
+        ymed_full = torch.as_tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+        zone_size_x = dx_full * ymed_full
+        zone_size_y = dy_full
+        zone_size_z = dz_full
     else:
-        zone_size_x = torch.ones((1, ny_tot, nz_tot), device=device, dtype=dtype) * dx
-    
+        zone_size_x = dx_full
+        zone_size_y = dy_full
+        zone_size_z = dz_full
+
     return zone_size_x, zone_size_y, zone_size_z
 
 
 def _compute_volumes_and_surfaces_full(grid):
     """Compute cell volumes and surface areas for full field including ghost cells."""
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
-    nx = grid.nx
-    ny = grid.ny
-    nz = grid.nz
-    
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     dtype = torch.float64
-    
-    # Get full coordinates
-    ymed_full = _get_full_ymed(grid, device, dtype).squeeze()  # [ny_tot]
-    zmed_full = _get_full_zmed(grid, device, dtype).squeeze()  # [nz_tot]
-    
-    ny_tot = ny + 2 * nghy
-    nz_tot = nz + 2 * nghz
-    
-    # For spherical coordinates
-    if grid.coordsys.name == "SPHERICAL":
-        # r = ymed, theta = zmed
-        r = ymed_full.view(1, -1, 1).expand(1, ny_tot, nz_tot)
-        theta = zmed_full.view(1, 1, -1).expand(1, ny_tot, nz_tot)
-        
-        # Zone sizes
-        zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid)
-        
-        # Surface area in Z direction (r * sin(theta) * dphi * dr)
-        # SurfZ = r * sin(theta) * dx * dy (at constant theta)
-        sin_theta = torch.sin(theta)
-        surf_z = r * sin_theta * zone_size_x[:, :, :] * zone_size_y[:, :, :]
-        
-        # Cell volume: r^2 * sin(theta) * dr * dtheta * dphi
-        vol = r * r * sin_theta * zone_size_x * zone_size_y * zone_size_z
-        
-        # Surface in X: r * dr * dtheta
-        surf_x = r * zone_size_y * zone_size_z
-        
-        # Surface in Y: r * sin(theta) * dx * dz
-        surf_y = r * sin_theta * zone_size_x * zone_size_z
-        
-    elif grid.coordsys.name == "CYLINDRICAL":
-        r = ymed_full.view(1, -1, 1).expand(1, ny_tot, nz_tot)
-        zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid)
-        
-        surf_z = r * zone_size_x * zone_size_y
-        vol = r * zone_size_x * zone_size_y * zone_size_z
-        surf_x = zone_size_y * zone_size_z
-        surf_y = r * zone_size_x * zone_size_z
-        
-    else:
-        # Cartesian
-        zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid)
-        
-        vol = zone_size_x * zone_size_y * zone_size_z
-        surf_x = zone_size_y * zone_size_z
-        surf_y = zone_size_x * zone_size_z
-        surf_z = zone_size_x * zone_size_y
-    
+
+    vol = torch.as_tensor(grid.volume, device=device, dtype=dtype)
+
+    sxi = torch.as_tensor(grid.sxi, device=device, dtype=dtype).view(-1, 1, 1)
+    sxj = torch.as_tensor(grid.sxj, device=device, dtype=dtype).view(1, -1, 1)
+    sxk = torch.as_tensor(grid.sxk, device=device, dtype=dtype).view(1, 1, -1)
+    syj = torch.as_tensor(grid.syj, device=device, dtype=dtype).view(1, -1, 1)
+    syk = torch.as_tensor(grid.syk, device=device, dtype=dtype).view(1, 1, -1)
+    szj = torch.as_tensor(grid.szj, device=device, dtype=dtype).view(1, -1, 1)
+    szk = torch.as_tensor(grid.szk, device=device, dtype=dtype).view(1, 1, -1)
+
+    nx_tot = len(grid.dx)
+    ny_tot = len(grid.dy)
+    nz_tot = len(grid.dz)
+    surf_x = (sxj * sxk).expand(nx_tot, ny_tot, nz_tot)
+    surf_y = sxi * syj * syk
+    surf_z = sxi * szj * szk
+
     return vol, surf_x, surf_y, surf_z
 
 

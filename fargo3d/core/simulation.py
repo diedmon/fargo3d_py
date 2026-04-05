@@ -275,6 +275,10 @@ class Simulation:
         # inside the hydro substep after the potential is refreshed.
         # p3diso planets do not feel the disk, so AdvanceSystemFromDisk(dt)
         # would be a no-op for this setup.
+        #
+        # CRITICAL: FARGO3D advances the orbit with subcycling (5 substeps),
+        # then rotates the planet's azimuthal phase by OMEGAFRAME*dt ONCE.
+        # Python must do the same - rotate AFTER subcycling, not inside it.
         for _ in range(subcycling):
             self.planetary_system.advance_rk5(
                 sub_dt,
@@ -283,6 +287,7 @@ class Simulation:
                 indirect_term=indirect_term,
             )
 
+        # Rotate the planet's azimuthal position by OMEGAFRAME*dt (once per full step)
         self.planetary_system.rotate(self.omega_frame * dt)
     
     @property

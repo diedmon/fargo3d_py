@@ -29,82 +29,42 @@ def _get_cached_geometry(grid: 'Grid', device, dtype):
     if hasattr(grid, cache_key):
         return getattr(grid, cache_key)
     
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
-    ny = grid.ny
-    nz = grid.nz
-    ny_tot = ny + 2 * nghy
-    nz_tot = nz + 2 * nghz
-    
-    # Get active zone sizes from numpy arrays (one-time)
-    ymed_active = grid.ymed[nghy:nghy + ny]
-    zmed_active = grid.zmed[nghz:nghz + nz]
-    
-    # Compute zone sizes
-    if hasattr(grid, 'ymin') and len(grid.ymin) > ny:
-        ymin_active = grid.ymin[nghy:nghy + ny + 1]
-        zone_size_y_active_np = (ymin_active[1:] - ymin_active[:-1]).reshape(1, -1, 1)
-    else:
-        dy = (ymed_active[-1] - ymed_active[0]) / max(len(ymed_active) - 1, 1)
-        zone_size_y_active_np = np.full((1, ny, 1), dy)
-    
-    if hasattr(grid, 'zmin') and len(grid.zmin) > nz:
-        zmin_active = grid.zmin[nghz:nghz + nz + 1]
-        zone_size_z_active_np = (zmin_active[1:] - zmin_active[:-1]).reshape(1, 1, -1)
-    else:
-        dz = (zmed_active[-1] - zmed_active[0]) / max(len(zmed_active) - 1, 1)
-        zone_size_z_active_np = np.full((1, 1, nz), dz)
-    
-    # Create GPU tensors once
-    zone_size_y = torch.zeros((1, ny_tot, 1), device=device, dtype=dtype)
-    zone_size_y[:, nghy:nghy+ny, :] = torch.from_numpy(zone_size_y_active_np).to(device=device, dtype=dtype)
-    zone_size_y[:, :nghy, :] = zone_size_y[:, nghy:nghy+1, :]
-    zone_size_y[:, nghy+ny:, :] = zone_size_y[:, nghy+ny-1:nghy+ny, :]
-    
-    zone_size_z = torch.zeros((1, 1, nz_tot), device=device, dtype=dtype)
-    zone_size_z[:, :, nghz:nghz+nz] = torch.from_numpy(zone_size_z_active_np).to(device=device, dtype=dtype)
-    zone_size_z[:, :, :nghz] = zone_size_z[:, :, nghz:nghz+1]
-    zone_size_z[:, :, nghz+nz:] = zone_size_z[:, :, nghz+nz-1:nghz+nz]
-    
-    # Full coordinates
-    ymed_full = torch.zeros(ny_tot, device=device, dtype=dtype)
-    ymed_full[nghy:nghy+ny] = torch.from_numpy(ymed_active).to(device=device, dtype=dtype)
-    ymed_full[:nghy] = ymed_full[nghy]
-    ymed_full[nghy+ny:] = ymed_full[nghy+ny-1]
-    
-    zmed_full = torch.zeros(nz_tot, device=device, dtype=dtype)
-    zmed_full[nghz:nghz+nz] = torch.from_numpy(zmed_active).to(device=device, dtype=dtype)
-    zmed_full[:nghz] = zmed_full[nghz]
-    zmed_full[nghz+nz:] = zmed_full[nghz+nz-1]
-    
-    # Compute volumes and surfaces
+    nx_tot = len(grid.dx)
+    ny_tot = len(grid.dy)
+    nz_tot = len(grid.dz)
+
+    dx_full = torch.as_tensor(grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
+    dy_full = torch.as_tensor(grid.dy, device=device, dtype=dtype).view(1, -1, 1)
+    dz_full = torch.as_tensor(grid.dz, device=device, dtype=dtype).view(1, 1, -1)
+    ymed_full = torch.as_tensor(grid.ymed, device=device, dtype=dtype)
+    zmed_full = torch.as_tensor(grid.zmed, device=device, dtype=dtype)
+
     if grid.coordsys.name == "SPHERICAL":
-        r = ymed_full.view(1, -1, 1)
-        theta = zmed_full.view(1, 1, -1)
-        sin_theta = torch.sin(theta)
-        
-        zone_size_x = torch.ones((1, ny_tot, nz_tot), device=device, dtype=dtype)
-        
-        surf_z = r * sin_theta * zone_size_x * zone_size_y
-        vol = r * r * sin_theta * zone_size_x * zone_size_y * zone_size_z
-        surf_x = r * zone_size_y * zone_size_z
-        surf_y = r * sin_theta * zone_size_x * zone_size_z
-        
+        zone_size_x = dx_full * ymed_full.view(1, -1, 1) * torch.sin(zmed_full.view(1, 1, -1))
+        zone_size_y = dy_full
+        zone_size_z = dz_full * ymed_full.view(1, -1, 1)
     elif grid.coordsys.name == "CYLINDRICAL":
-        r = ymed_full.view(1, -1, 1)
-        zone_size_x = torch.ones((1, ny_tot, nz_tot), device=device, dtype=dtype)
-        
-        surf_z = r * zone_size_x * zone_size_y
-        vol = r * zone_size_x * zone_size_y * zone_size_z
-        surf_x = zone_size_y * zone_size_z
-        surf_y = r * zone_size_x * zone_size_z
-        
-    else:  # CARTESIAN
-        zone_size_x = torch.ones((1, ny_tot, nz_tot), device=device, dtype=dtype)
-        vol = zone_size_x * zone_size_y * zone_size_z
-        surf_x = zone_size_y * zone_size_z
-        surf_y = zone_size_x * zone_size_z
-        surf_z = zone_size_x * zone_size_y
+        zone_size_x = dx_full * ymed_full.view(1, -1, 1)
+        zone_size_y = dy_full
+        zone_size_z = dz_full
+    else:
+        zone_size_x = dx_full
+        zone_size_y = dy_full
+        zone_size_z = dz_full
+
+    vol = torch.as_tensor(grid.volume, device=device, dtype=dtype)
+
+    sxi = torch.as_tensor(grid.sxi, device=device, dtype=dtype).view(-1, 1, 1)
+    sxj = torch.as_tensor(grid.sxj, device=device, dtype=dtype).view(1, -1, 1)
+    sxk = torch.as_tensor(grid.sxk, device=device, dtype=dtype).view(1, 1, -1)
+    syj = torch.as_tensor(grid.syj, device=device, dtype=dtype).view(1, -1, 1)
+    syk = torch.as_tensor(grid.syk, device=device, dtype=dtype).view(1, 1, -1)
+    szj = torch.as_tensor(grid.szj, device=device, dtype=dtype).view(1, -1, 1)
+    szk = torch.as_tensor(grid.szk, device=device, dtype=dtype).view(1, 1, -1)
+
+    surf_x = (sxj * sxk).expand(nx_tot, ny_tot, nz_tot)
+    surf_y = sxi * syj * syk
+    surf_z = sxi * szj * szk
     
     # Cache everything
     cache = {
@@ -153,52 +113,11 @@ def _vanleer_slope_y_vectorized(fields, zone_size_y):
     dz_km1[:, 1:, :] = zone_size_y[:, :-1, :]
     dz_km1[:, 0, :] = zone_size_y[:, 0, :]
     
-    dz_kp1 = torch.zeros_like(zone_size_y)
-    dz_kp1[:, :-1, :] = zone_size_y[:, 1:, :]
-    dz_kp1[:, -1, :] = zone_size_y[:, -1, :]
-    
-    # Compute slopes
-    dqm = (fields - f_km1) / (zone_size_y.unsqueeze(0) + 1e-30)
-    dqp = (f_kp1 - fields) / (dz_kp1.unsqueeze(0) + 1e-30)
-    
-    slopes = torch.where(
-        (dqm * dqp) > 0,
-        2.0 * dqm * dqp / (dqm + dqp + 1e-30),
-        torch.zeros_like(fields)
-    )
-    
-    return slopes
-
-
-def _vanleer_qs_y_vectorized(fields, slopes, vy, zone_size_y, dt):
-    """
-    Compute upwinded interface values for multiple fields at once.
-    """
-    if isinstance(fields, list):
-        fields = torch.stack(fields, dim=0)
-    if isinstance(slopes, list):
-        slopes = torch.stack(slopes, dim=0)
-    
-    # Get shifted values
-    f_km1 = torch.zeros_like(fields)
-    f_km1[:, :, 1:, :] = fields[:, :, :-1, :]
-    f_km1[:, :, 0, :] = fields[:, :, 0, :]
-    
-    s_km1 = torch.zeros_like(slopes)
-    s_km1[:, :, 1:, :] = slopes[:, :, :-1, :]
-    s_km1[:, :, 0, :] = slopes[:, :, 0, :]
-    
-    dz_km1 = torch.zeros_like(zone_size_y)
-    dz_km1[:, 1:, :] = zone_size_y[:, :-1, :]
-    dz_km1[:, 0, :] = zone_size_y[:, 0, :]
-    
-    # vy shifted
-    vy_km1 = torch.zeros_like(vy)
-    vy_km1[:, 1:, :] = vy[:, :-1, :]
-    vy_km1[:, 0, :] = vy[:, 0, :]
+    # FARGO3D VanLeerY_b.c uses CURRENT cell's velocity (vy[l]) for BOTH branches
+    # NOT the upstream cell's velocity.
     
     # Left and right states
-    qL = f_km1 + 0.5 * (dz_km1.unsqueeze(0) - vy_km1.unsqueeze(0) * dt) * s_km1
+    qL = f_km1 + 0.5 * (dz_km1.unsqueeze(0) - vy.unsqueeze(0) * dt) * s_km1
     qR = fields - 0.5 * (zone_size_y.unsqueeze(0) + vy.unsqueeze(0) * dt) * slopes
     
     # Upwind
@@ -406,11 +325,10 @@ def _vanleer_qs_z_vectorized(fields, slopes, vz, zone_size_z, dt):
     dz_km1[:, :, 1:] = zone_size_z[:, :, :-1]
     dz_km1[:, :, 0] = zone_size_z[:, :, 0]
     
-    vz_km1 = torch.zeros_like(vz)
-    vz_km1[:, :, 1:] = vz[:, :, :-1]
-    vz_km1[:, :, 0] = vz[:, :, 0]
+    # FARGO3D VanLeerZ_b.c uses CURRENT cell's velocity (vz[l]) for BOTH branches
+    # NOT the upstream cell's velocity.
     
-    qL = f_km1 + 0.5 * (dz_km1.unsqueeze(0) - vz_km1.unsqueeze(0) * dt) * s_km1
+    qL = f_km1 + 0.5 * (dz_km1.unsqueeze(0) - vz.unsqueeze(0) * dt) * s_km1
     qR = fields - 0.5 * (zone_size_z.unsqueeze(0) + vz.unsqueeze(0) * dt) * slopes
     
     qs = torch.where(vz.unsqueeze(0) > 0, qL, qR)
