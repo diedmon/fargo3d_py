@@ -93,6 +93,8 @@ def get_p3diso_config() -> Dict[str, Any]:
         'NU': 1.0e-5,                           # Uniform kinematic viscosity
         'SIGMASLOPE': 1.0,                      # Slope of surface density profile
         'FLARINGINDEX': 0.5,                    # Flaring index for disk thickness
+        'SUBSTEP2': True,                       # Artificial viscosity (von Neumann-Richtmyer)
+                                                # Set False to match FARGO3D compiled without -DVISCOSITY
         'ADIABATIC': False,                     # Use adiabatic equation of state
         'GAMMA': 1.6666666667,                  # Adiabatic index (5/3 for monatomic gas)
         

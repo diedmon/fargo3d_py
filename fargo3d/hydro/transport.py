@@ -1776,7 +1776,7 @@ def _advect_vanleer_z_full(field, vz, zone_size_z, dt):
 # These match FARGO3D's VanLeerZ_a.c, VanLeerZ_b.c, UpdateDensityZ.c, UpdateZ.c
 # =============================================================================
 
-def _vanleer_z_a(q, zone_size_z):
+def _vanleer_z_a(q, zone_size_z, scratch=None):
     """
     Compute Van Leer slopes for Z direction.
     
@@ -1793,7 +1793,10 @@ def _vanleer_z_a(q, zone_size_z):
         slope: Limited slopes (nx, ny, nz)
     """
     nx, ny, nz = q.shape
-    slope = torch.zeros_like(q)
+    if scratch is None:
+        slope = torch.zeros_like(q)
+    else:
+        slope = scratch
     
     # FARGO3D: for (k=1; k<size_z; k++)
     # size_z = Nz + 2*NGHZ - 1 = nz - 1
@@ -1834,7 +1837,7 @@ def _vanleer_z_a(q, zone_size_z):
     return slope
 
 
-def _vanleer_z_b(q, slope, vz, zone_size_z, dt):
+def _vanleer_z_b(q, slope, vz, zone_size_z, dt, scratch=None):
     """
     Compute upwinded interface values (DensStar or Qs).
     
@@ -1855,11 +1858,12 @@ def _vanleer_z_b(q, slope, vz, zone_size_z, dt):
         qs: Upwinded interface values (nx, ny, nz)
     """
     nx, ny, nz = q.shape
-    # FARGO3D only overwrites the interior staggered interfaces here. Keep the
-    # untouched layers seeded from the cell-centered state instead of forcing
-    # them to zero so the boundary fluxes remain closer to the C scratch-field
-    # behavior.
-    qs = q.clone()
+    # FARGO3D keeps Qs as a persistent scratch field and only overwrites the
+    # interior staggered interfaces in this kernel.
+    if scratch is None:
+        qs = torch.zeros_like(q)
+    else:
+        qs = scratch
     
     # Get q[k-1]
     q_km1 = torch.zeros_like(q)
@@ -1989,14 +1993,17 @@ def _update_z_exact(field, qs, dens_star, vz, surf_z, vol, dt):
 # FARGO3D Exact Y Transport Functions
 # =============================================================================
 
-def _vanleer_y_a(q, zone_size_y):
+def _vanleer_y_a(q, zone_size_y, scratch=None):
     """
     Compute Van Leer slopes for Y direction.
     
     EXACT match to FARGO3D's VanLeerY_a.c
     """
     nx, ny, nz = q.shape
-    slope = torch.zeros_like(q)
+    if scratch is None:
+        slope = torch.zeros_like(q)
+    else:
+        slope = scratch
     
     # Get neighboring values
     q_jm1 = torch.zeros_like(q)
@@ -2033,18 +2040,19 @@ def _vanleer_y_a(q, zone_size_y):
     return slope
 
 
-def _vanleer_y_b(q, slope, vy, zone_size_y, dt):
+def _vanleer_y_b(q, slope, vy, zone_size_y, dt, scratch=None):
     """
     Compute upwinded interface values for Y direction.
     
     EXACT match to FARGO3D's VanLeerY_b.c
     """
     nx, ny, nz = q.shape
-    # FARGO3D only overwrites the interior staggered interfaces here. Keep the
-    # untouched layers seeded from the cell-centered state instead of forcing
-    # them to zero so the boundary fluxes remain closer to the C scratch-field
-    # behavior.
-    qs = q.clone()
+    # FARGO3D keeps Qs as a persistent scratch field and only overwrites the
+    # interior staggered interfaces in this kernel.
+    if scratch is None:
+        qs = torch.zeros_like(q)
+    else:
+        qs = scratch
     
     # Get q[j-1]
     q_jm1 = torch.zeros_like(q)

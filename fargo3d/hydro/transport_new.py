@@ -25,6 +25,40 @@ if TYPE_CHECKING:
     from ..core.field import Field
 
 
+def _get_transport_scratch(fluid: 'Fluid', name: str, template):
+    """
+    Reuse persistent transport scratch arrays like FARGO3D's global Qs/DensStar.
+
+    FARGO3D allocates these work fields once and each Van Leer pass only
+    overwrites the interior interfaces, leaving the outer layers untouched.
+    Keeping persistent scratch arrays lets the Python port mirror that behavior
+    instead of reseeding those layers from the current cell-centered state.
+    """
+    scratch = getattr(fluid, name, None)
+
+    if HAS_TORCH and isinstance(template, torch.Tensor):
+        if (
+            scratch is None
+            or not isinstance(scratch, torch.Tensor)
+            or scratch.shape != template.shape
+            or scratch.device != template.device
+            or scratch.dtype != template.dtype
+        ):
+            scratch = torch.zeros_like(template)
+            setattr(fluid, name, scratch)
+        return scratch
+
+    if (
+        scratch is None
+        or (HAS_TORCH and isinstance(scratch, torch.Tensor))
+        or scratch.shape != template.shape
+        or scratch.dtype != template.dtype
+    ):
+        scratch = np.zeros_like(template)
+        setattr(fluid, name, scratch)
+    return scratch
+
+
 def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
     """
     Transport ALL momentum fields and density in Z direction using Van Leer.
@@ -62,8 +96,19 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
 
         # Compute interface density from the pre-transport density, then use it
         # for every non-density flux before updating density itself.
-        slope = _vanleer_z_a(rho_old, zone_size_z)
-        dens_star = _vanleer_z_b(rho_old, slope, vz, zone_size_z, dt)
+        slope = _vanleer_z_a(
+            rho_old,
+            zone_size_z,
+            scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
+        )
+        dens_star = _vanleer_z_b(
+            rho_old,
+            slope,
+            vz,
+            zone_size_z,
+            dt,
+            scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
+        )
         
         # Transport ALL momentum fields
         # Match FARGO3D transport.c ordering exactly:
@@ -77,8 +122,19 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
             fluid.mmz.data,
         ]:
             div_rho = field / (rho_old + 1e-30)
-            slope = _vanleer_z_a(div_rho, zone_size_z)
-            qs = _vanleer_z_b(div_rho, slope, vz, zone_size_z, dt)
+            slope = _vanleer_z_a(
+                div_rho,
+                zone_size_z,
+                scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
+            )
+            qs = _vanleer_z_b(
+                div_rho,
+                slope,
+                vz,
+                zone_size_z,
+                dt,
+                scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
+            )
             _update_z_exact(field, qs, dens_star, vz, surf_z, cell_volume, dt)
 
         _update_density_z_fargo3d_exact(rho, dens_star, vz, surf_z, cell_volume, dt)
@@ -197,8 +253,19 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
 
         # Compute interface density from the pre-transport density, then use it
         # for every non-density flux before updating density itself.
-        slope = _vanleer_y_a(rho_old, zone_size_y)
-        dens_star = _vanleer_y_b(rho_old, slope, vy, zone_size_y, dt)
+        slope = _vanleer_y_a(
+            rho_old,
+            zone_size_y,
+            scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
+        )
+        dens_star = _vanleer_y_b(
+            rho_old,
+            slope,
+            vy,
+            zone_size_y,
+            dt,
+            scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
+        )
         
         # Transport ALL momentum fields
         # Match FARGO3D transport.c ordering exactly:
@@ -212,8 +279,19 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
             fluid.mmz.data,
         ]:
             div_rho = field / (rho_old + 1e-30)
-            slope = _vanleer_y_a(div_rho, zone_size_y)
-            qs = _vanleer_y_b(div_rho, slope, vy, zone_size_y, dt)
+            slope = _vanleer_y_a(
+                div_rho,
+                zone_size_y,
+                scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
+            )
+            qs = _vanleer_y_b(
+                div_rho,
+                slope,
+                vy,
+                zone_size_y,
+                dt,
+                scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
+            )
             _update_y_exact(field, qs, dens_star, vy, surf_y, cell_volume, dt)
 
         _update_density_y_fargo3d_exact(rho, dens_star, vy, surf_y, cell_volume, dt)

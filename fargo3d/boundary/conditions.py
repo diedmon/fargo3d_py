@@ -351,7 +351,7 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
 
     # Y boundaries for VZ
     if vz_inner_bc == 'symmetric':
-        apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+        apply_symmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
     elif vz_inner_bc == 'reflecting':
@@ -360,7 +360,7 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
 
     if vz_outer_bc == 'symmetric':
-        apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+        apply_symmetric_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     elif vz_outer_bc == 'open':
         apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     elif vz_outer_bc == 'reflecting':
@@ -375,14 +375,14 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         if energy_inner_bc == 'open':
             apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
         elif energy_inner_bc == 'symmetric':
-            apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+            apply_symmetric_y(fluid.energy.data, grid, inner=True, nghost=nghy)
         elif energy_inner_bc == 'reflecting':
             apply_reflecting_y(fluid.energy.data, grid, inner=True, nghost=nghy)
 
         if energy_outer_bc == 'open':
             apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
         elif energy_outer_bc == 'symmetric':
-            apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+            apply_symmetric_y(fluid.energy.data, grid, inner=False, nghost=nghy)
         elif energy_outer_bc == 'reflecting':
             apply_reflecting_y(fluid.energy.data, grid, inner=False, nghost=nghy)
 
@@ -1287,6 +1287,68 @@ def apply_antisymmetric_y(
                         field[:, j, :] = -field[:, j_src, :]
 
 
+def apply_symmetric_y(
+    field: np.ndarray,
+    grid: 'Grid',
+    inner: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply symmetric boundary conditions in Y direction for centered fields.
+
+    Mirror centered values across the radial boundary face.
+    """
+    nx, ny, nz = field.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    has_ghost_cells = ny > grid_ny
+
+    if HAS_TORCH and isinstance(field, torch.Tensor):
+        if has_ghost_cells:
+            if inner:
+                j_indices = torch.arange(nghy, device=field.device)
+                src_indices = 2 * nghy - 1 - j_indices
+                field[:, :nghy, :] = field[:, src_indices, :]
+            else:
+                j_start = nghy + grid_ny
+                j_indices = torch.arange(j_start, ny, device=field.device)
+                src_indices = 2 * j_start - 1 - j_indices
+                src_indices = torch.clamp(src_indices, 0, ny - 1)
+                field[:, j_start:ny, :] = field[:, src_indices, :]
+        else:
+            if inner:
+                j_indices = torch.arange(nghost, device=field.device)
+                src_indices = 2 * nghost - 1 - j_indices
+                field[:, :nghost, :] = field[:, src_indices, :]
+            else:
+                j_start = ny - nghost
+                j_indices = torch.arange(j_start, ny, device=field.device)
+                src_indices = 2 * j_start - 1 - j_indices
+                src_indices = torch.clamp(src_indices, 0, ny - 1)
+                field[:, j_start:ny, :] = field[:, src_indices, :]
+    else:
+        if has_ghost_cells:
+            if inner:
+                for j in range(nghy):
+                    field[:, j, :] = field[:, 2 * nghy - 1 - j, :]
+            else:
+                j_start = nghy + grid_ny
+                for j in range(j_start, ny):
+                    j_src = 2 * j_start - 1 - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = field[:, j_src, :]
+        else:
+            if inner:
+                for j in range(nghost):
+                    field[:, j, :] = field[:, 2 * nghost - 1 - j, :]
+            else:
+                j_start = ny - nghost
+                for j in range(j_start, ny):
+                    j_src = 2 * j_start - 1 - j
+                    if 0 <= j_src < ny:
+                        field[:, j, :] = field[:, j_src, :]
+
+
 def apply_open_y(
     field: np.ndarray,
     grid: 'Grid',
@@ -1698,10 +1760,15 @@ def apply_symmetric_z(
     Apply symmetric boundary conditions in Z direction for centered fields.
     FULLY VECTORIZED for GPU!
 
-    Copy the nearest active centered value into the ghost layers.
+    Mirror centered values across the boundary face.
 
-    This matches std/boundaries.txt:
-    `SYMMETRIC: Centered: |a|a|`
+    For NGHZ ghost cells this gives:
+    - lower: ghost k -> active (2*NGHZ-1-k)
+    - upper: ghost k -> active (2*(k_start)-1-k)
+
+    This matches the centered symmetric behavior used by FARGO3D's generated
+    boundary code, rather than flat-copying the last active layer into every
+    ghost cell.
     """
     nx, ny, nz = field.shape
     nghz = getattr(grid, 'nghz', nghost)
@@ -1711,39 +1778,49 @@ def apply_symmetric_z(
     if HAS_TORCH and isinstance(field, torch.Tensor):
         if has_ghost_cells:
             if lower:
-                source = field[:, :, nghz:nghz+1]
-                field[:, :, :nghz] = source.expand(nx, ny, nghz)
+                k_indices = torch.arange(nghz, device=field.device)
+                src_indices = 2 * nghz - 1 - k_indices
+                field[:, :, :nghz] = field[:, :, src_indices]
             else:
                 k_start = nghz + grid_nz
                 if k_start < nz:
-                    source = field[:, :, k_start - 1:k_start]
-                    field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
+                    k_indices = torch.arange(k_start, nz, device=field.device)
+                    src_indices = 2 * k_start - 1 - k_indices
+                    src_indices = torch.clamp(src_indices, 0, nz - 1)
+                    field[:, :, k_start:nz] = field[:, :, src_indices]
         else:
             if lower:
-                source = field[:, :, nghost:nghost+1]
-                field[:, :, :nghost] = source.expand(nx, ny, nghost)
+                k_indices = torch.arange(nghost, device=field.device)
+                src_indices = 2 * nghost - 1 - k_indices
+                field[:, :, :nghost] = field[:, :, src_indices]
             else:
                 k_start = nz - nghost
                 if k_start < nz:
-                    source = field[:, :, k_start - 1:k_start]
-                    field[:, :, k_start:nz] = source.expand(nx, ny, nz - k_start)
+                    k_indices = torch.arange(k_start, nz, device=field.device)
+                    src_indices = 2 * k_start - 1 - k_indices
+                    src_indices = torch.clamp(src_indices, 0, nz - 1)
+                    field[:, :, k_start:nz] = field[:, :, src_indices]
     else:
         if has_ghost_cells:
             if lower:
                 for k in range(nghz):
-                    field[:, :, k] = field[:, :, nghz]
+                    field[:, :, k] = field[:, :, 2 * nghz - 1 - k]
             else:
                 k_start = nghz + grid_nz
                 for k in range(k_start, nz):
-                    field[:, :, k] = field[:, :, k_start - 1]
+                    k_src = 2 * k_start - 1 - k
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = field[:, :, k_src]
         else:
             if lower:
                 for k in range(nghost):
-                    field[:, :, k] = field[:, :, nghost]
+                    field[:, :, k] = field[:, :, 2 * nghost - 1 - k]
             else:
                 k_start = nz - nghost
                 for k in range(k_start, nz):
-                    field[:, :, k] = field[:, :, k_start - 1]
+                    k_src = 2 * k_start - 1 - k
+                    if 0 <= k_src < nz:
+                        field[:, :, k] = field[:, :, k_src]
 
 
 def apply_open_boundary_gpu(field, nghost, nx, ny, nz, inner):
