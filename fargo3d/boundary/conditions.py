@@ -924,13 +924,15 @@ def apply_keplerian_3d_sph_vazim_rad(
         # Keplerian factor: sqrt(r_act / r_gh)
         keplerian_factor = torch.sqrt(r_act / r_gh)  # [nghost]
         
-        # Pressure support correction
-        h = aspect_ratio * (r_avg / r0) ** flaring_index  # [nghost]
+        # Match std/boundaries.txt exactly:
+        # 1 + (2 + SIGMASLOPE - FLARINGINDEX) * (r_act-r_gh)/R0
+        #     * FLARINGINDEX * ASPECTRATIO^2 * (r_avg/R0)^(2*FLARINGINDEX-1)
         pressure_correction = 1.0 + (
-            (2.0 + sigma_slope - flaring_index) * 
-            (r_act - r_gh) / r0 *
-            flaring_index * h * h *
-            (r_avg / r0) ** (2.0 * flaring_index - 1.0)
+            (2.0 + sigma_slope - flaring_index)
+            * (r_act - r_gh) / r0
+            * flaring_index
+            * (aspect_ratio * aspect_ratio)
+            * (r_avg / r0) ** (2.0 * flaring_index - 1.0)
         )  # [nghost]
         
         # Get velocity at active cell: vv = vx[:, jact, :]
@@ -980,11 +982,10 @@ def apply_keplerian_3d_sph_vazim_rad(
                     r_avg = 0.5 * (r_act + r_gh)
                     
                     keplerian_factor = math.sqrt(r_act / r_gh)
-                    h = aspect_ratio * (r_avg / r0) ** flaring_index
                     pressure_correction = 1.0 + (
                         (2.0 + sigma_slope - flaring_index) * 
                         (r_act - r_gh) / r0 *
-                        flaring_index * h * h *
+                        flaring_index * (aspect_ratio * aspect_ratio) *
                         (r_avg / r0) ** (2.0 * flaring_index - 1.0)
                     )
                     
@@ -1008,11 +1009,10 @@ def apply_keplerian_3d_sph_vazim_rad(
                     r_avg = 0.5 * (r_act + r_gh)
                     
                     keplerian_factor = math.sqrt(r_act / r_gh)
-                    h = aspect_ratio * (r_avg / r0) ** flaring_index
                     pressure_correction = 1.0 + (
                         (2.0 + sigma_slope - flaring_index) * 
                         (r_act - r_gh) / r0 *
-                        flaring_index * h * h *
+                        flaring_index * (aspect_ratio * aspect_ratio) *
                         (r_avg / r0) ** (2.0 * flaring_index - 1.0)
                     )
                     
@@ -1036,11 +1036,10 @@ def apply_keplerian_3d_sph_vazim_rad(
                     r_avg = 0.5 * (r_act + r_gh)
                     
                     keplerian_factor = math.sqrt(r_act / r_gh)
-                    h = aspect_ratio * (r_avg / r0) ** flaring_index
                     pressure_correction = 1.0 + (
                         (2.0 + sigma_slope - flaring_index) * 
                         (r_act - r_gh) / r0 *
-                        flaring_index * h * h *
+                        flaring_index * (aspect_ratio * aspect_ratio) *
                         (r_avg / r0) ** (2.0 * flaring_index - 1.0)
                     )
                     
@@ -1064,11 +1063,10 @@ def apply_keplerian_3d_sph_vazim_rad(
                     r_avg = 0.5 * (r_act + r_gh)
                     
                     keplerian_factor = math.sqrt(r_act / r_gh)
-                    h = aspect_ratio * (r_avg / r0) ** flaring_index
                     pressure_correction = 1.0 + (
                         (2.0 + sigma_slope - flaring_index) * 
                         (r_act - r_gh) / r0 *
-                        flaring_index * h * h *
+                        flaring_index * (aspect_ratio * aspect_ratio) *
                         (r_avg / r0) ** (2.0 * flaring_index - 1.0)
                     )
                     

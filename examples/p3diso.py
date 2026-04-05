@@ -144,6 +144,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         'NTOT': 201,                          # Total number of time steps
         'NINTERM': 10,                          # Time steps between outputs
         'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
+        'CFL': 0.44,                            # Match std/stdpar.par default
         'OUTPUTDIR': 'outputs/p3diso',
     }
     return config

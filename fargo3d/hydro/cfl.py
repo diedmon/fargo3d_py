@@ -85,23 +85,28 @@ def compute_cfl(
     nghy = grid.nghy if hasattr(grid, 'nghy') else 0
     nghz = grid.nghz if hasattr(grid, 'nghz') else 0
     
-    # Extract ACTIVE cells only (exclude ghost cells)
-    # Field shape is (nx + 2*nghx, ny + 2*nghy, nz + 2*nghz)
-    # Active cells are in range [nghx:nx+nghx, nghy:ny+nghy, nghz:nz+nghz]
-    # Check if fields have ghost cells (shape larger than active grid)
+    # Keep the full fields around for Y/Z edge-neighbor lookups. FARGO3D samples
+    # j+1 and k+1 from ghost cells at the last active row/column.
+    density_full = density
+    vx_full = vx
+    vy_full = vy
+    vz_full = vz
+    energy_full = energy
+    vx_med_full = vx_med
+
+    # Extract active cells only (exclude ghost cells)
     has_ghost_cells = (density.shape[1] > grid.ny) or (density.shape[2] > grid.nz)
     
     if has_ghost_cells:
-        # Fields have ghost cells - extract active cells
-        density = density[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
-        vx = vx[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
-        vy = vy[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
-        vz = vz[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+        active = (slice(nghx, nghx + grid.nx), slice(nghy, nghy + grid.ny), slice(nghz, nghz + grid.nz))
+        density = density_full[active]
+        vx = vx_full[active]
+        vy = vy_full[active]
+        vz = vz_full[active]
         if energy is not None:
-            energy = energy[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+            energy = energy_full[active]
         if vx_med is not None and (vx_med.shape[0] > grid.ny or vx_med.shape[1] > grid.nz):
-            # vx_med is 2D (ny, nz) - slice it too
-            vx_med = vx_med[nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+            vx_med = vx_med[nghy:nghy + grid.ny, nghz:nghz + grid.nz]
     
     # Convert to tensors if needed
     if not torch.is_tensor(density):
@@ -134,37 +139,52 @@ def compute_cfl(
         # Globally isothermal: use constant cs parameter
         cs_field = cs * torch.ones_like(density)
 
-    # Get cell sizes
-    dx = grid.dx
-
     device = density.device
     dtype = density.dtype
-
-    # Get ghost cell counts for proper indexing
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
-
-    # Build cell size arrays accounting for geometry
-    if hasattr(grid, 'ymed'):
-        # Non-Cartesian: scale dx by radius
-        ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
-        ymed = torch.tensor(ymed_active, device=device, dtype=dtype)
-        dx_3d = torch.tensor(dx, device=device, dtype=dtype).view(-1, 1, 1) * ymed.view(1, -1, 1)
-        if grid.coordsys.name == "SPHERICAL":
-            zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
-            zmed = torch.tensor(zmed_active, device=device, dtype=dtype)
-            dx_3d = dx_3d * torch.sin(zmed.view(1, 1, -1))
-    else:
-        dx_3d = torch.tensor(dx, device=device, dtype=dtype).view(-1, 1, 1)
-
-    # Use only active cell sizes for dy and dz
+    dx_active = grid.dx[nghx:nghx + grid.nx] if len(grid.dx) > grid.nx else grid.dx
     dy_active = grid.dy[nghy:nghy + grid.ny] if len(grid.dy) > grid.ny else grid.dy
     dz_active = grid.dz[nghz:nghz + grid.nz] if len(grid.dz) > grid.nz else grid.dz
-    dy_3d = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
-    dz_3d = torch.tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
+    ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+    zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
 
-    # Get minimum dx for shear limit (FARGO3D uses Mindx)
-    mindx = np.min(dx)
+    dx_t = torch.as_tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
+    dy_t = torch.as_tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
+    dz_t = torch.as_tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
+
+    if grid.coordsys.name == "SPHERICAL":
+        ymed_t = torch.as_tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+        zmed_t = torch.as_tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
+        dx_3d = dx_t * ymed_t * torch.sin(zmed_t)
+        dy_3d = dy_t
+        dz_3d = dz_t * ymed_t
+    elif grid.coordsys.name == "CYLINDRICAL":
+        ymed_t = torch.as_tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+        dx_3d = dx_t * ymed_t
+        dy_3d = dy_t
+        dz_3d = dz_t
+    else:
+        dx_3d = dx_t
+        dy_3d = dy_t
+        dz_3d = dz_t
+
+    # FARGO3D cfl_b.c uses Mindx = min(Sxi), i.e. the minimum azimuthal face width.
+    mindx = float(np.min(dx_active))
+
+    if has_ghost_cells:
+        vy_next = vy_full[nghx:nghx + grid.nx, nghy + 1:nghy + grid.ny + 1, nghz:nghz + grid.nz]
+        vz_next = vz_full[nghx:nghx + grid.nx, nghy:nghy + grid.ny, nghz + 1:nghz + grid.nz + 1]
+    else:
+        vy_next = np.empty_like(vy.cpu().numpy() if torch.is_tensor(vy) else vy)
+        vz_next = np.empty_like(vz.cpu().numpy() if torch.is_tensor(vz) else vz)
+        vy_np = vy.cpu().numpy() if torch.is_tensor(vy) else vy
+        vz_np = vz.cpu().numpy() if torch.is_tensor(vz) else vz
+        vy_next[:, :-1, :] = vy_np[:, 1:, :]
+        vy_next[:, -1, :] = vy_np[:, -1, :]
+        vz_next[:, :, :-1] = vz_np[:, :, 1:]
+        vz_next[:, :, -1] = vz_np[:, :, -1]
+
+    vy_next = torch.as_tensor(vy_next, device=device, dtype=dtype)
+    vz_next = torch.as_tensor(vz_next, device=device, dtype=dtype)
 
     # FARGO3D CFL formula (line 249 in cfl.c):
     # dtime[ll] = CFL/sqrt(cfl1^2 + cfl2^2 + cfl3^2 + cfl4^2 + cfl5^2 + cfl7^2)
@@ -193,13 +213,11 @@ def compute_cfl(
         cfl2 = vx_max / dx_3d
 
     # cfl3: Y velocity term
-    vy_shifted = torch.roll(vy, -1, dims=1)
-    vy_max = torch.maximum(torch.abs(vy), torch.abs(vy_shifted))
+    vy_max = torch.maximum(torch.abs(vy), torch.abs(vy_next))
     cfl3 = vy_max / dy_3d
 
     # cfl4: Z velocity term
-    vz_shifted = torch.roll(vz, -1, dims=2)
-    vz_max = torch.maximum(torch.abs(vz), torch.abs(vz_shifted))
+    vz_max = torch.maximum(torch.abs(vz), torch.abs(vz_next))
     cfl4 = vz_max / dz_3d
 
     # cfl5: velocity difference term (for artificial viscosity)
@@ -208,8 +226,8 @@ def compute_cfl(
     # This captures velocity gradients for artificial viscosity
     vx_full_shifted = torch.roll(vx, -1, dims=0)
     dvx = torch.abs(vx_full_shifted - vx) / dx_3d
-    dvy = torch.abs(vy_shifted - vy) / dy_3d
-    dvz = torch.abs(vz_shifted - vz) / dz_3d
+    dvy = torch.abs(vy_next - vy) / dy_3d
+    dvz = torch.abs(vz_next - vz) / dz_3d
     cfl5 = torch.maximum(torch.maximum(dvx, dvy), dvz) * 4.0 * CVNR
 
     # cfl7: viscosity term
@@ -234,11 +252,29 @@ def compute_cfl(
     # This is essential for FARGO simulations with Keplerian differential rotation
     # FARGO3D: shearlimit = CFL * Mindx / |vxmed[j]/r[j] - vxmed[j+1]/r[j+1]|
     if vx_med is not None and hasattr(grid, 'ymed'):
-        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
-        shear_limit = compute_shear_limit(
-            vx_med, ymed_active, zmed_active, cfl_factor, mindx,
-            grid.coordsys.name, device, dtype
-        )
+        if vx_med_full is not None and hasattr(vx_med_full, 'shape') and (
+            vx_med_full.shape[0] > grid.ny or vx_med_full.shape[1] > grid.nz
+        ):
+            shear_vx_med = vx_med_full
+            shear_ymed = grid.ymed
+            shear_limit = compute_shear_limit(
+                shear_vx_med,
+                shear_ymed,
+                cfl_factor,
+                mindx,
+                grid.coordsys.name,
+                device,
+                dtype,
+                nghy=nghy,
+                ny_active=grid.ny,
+                nghz=nghz,
+                nz_active=grid.nz,
+            )
+        else:
+            shear_limit = compute_shear_limit(
+                vx_med, ymed_active, cfl_factor, mindx,
+                grid.coordsys.name, device, dtype
+            )
         if shear_limit < dt:
             dt = shear_limit
 
@@ -248,12 +284,15 @@ def compute_cfl(
 def compute_shear_limit(
     vx_med,
     ymed: np.ndarray,
-    zmed: np.ndarray,
     cfl_factor: float,
     mindx: float,
     coordsys_name: str,
     device,
     dtype,
+    nghy: int = 0,
+    ny_active: int | None = None,
+    nghz: int = 0,
+    nz_active: int | None = None,
 ) -> float:
     """
     Compute shear limit for FARGO CFL.
@@ -278,12 +317,15 @@ def compute_shear_limit(
     Args:
         vx_med: Azimuthal mean velocity (2D: ny x nz)
         ymed: Radial coordinates
-        zmed: Vertical/colatitude coordinates (unused, kept for API consistency)
         cfl_factor: CFL safety factor
         mindx: Minimum dx (from grid)
         coordsys_name: Coordinate system name ("CYLINDRICAL", "SPHERICAL", etc.)
         device: Torch device
         dtype: Torch dtype
+        nghy: Lower Y ghost count when vx_med is a full YZ mesh
+        ny_active: Active Y cell count when vx_med is a full YZ mesh
+        nghz: Lower Z ghost count when vx_med is a full YZ mesh
+        nz_active: Active Z cell count when vx_med is a full YZ mesh
 
     Returns:
         Shear limit time step
@@ -292,20 +334,25 @@ def compute_shear_limit(
         vx_med = torch.tensor(vx_med, device=device, dtype=dtype)
 
     ny, nz = vx_med.shape
+    full_mesh = ny_active is not None and nz_active is not None and ny > ny_active
 
     if coordsys_name == "CARTESIAN":
-        # Cartesian: shearlimit = CFL * dx / |vxmed[j] - vxmed[j+1]|
         vxmed_shifted = torch.roll(vx_med, -1, dims=0)
         v_diff = torch.abs(vx_med - vxmed_shifted)
-        v_diff[-1, :] = v_diff[-2, :]
+        if full_mesh:
+            v_diff = v_diff[nghy:nghy + ny_active, nghz:nghz + nz_active]
+        else:
+            v_diff[-1, :] = v_diff[-2, :]
         shear_limit = cfl_factor * mindx / (torch.max(v_diff) + 1e-30)
     else:
-        # Cylindrical/Spherical: shearlimit = CFL * dx / |vxmed[j]/r[j] - vxmed[j+1]/r[j+1]|
         ymed_tensor = torch.tensor(ymed, device=device, dtype=dtype)
         omega = vx_med / ymed_tensor.view(-1, 1)
         omega_shifted = torch.roll(omega, -1, dims=0)
         omega_diff = torch.abs(omega - omega_shifted)
-        omega_diff[-1, :] = omega_diff[-2, :]
+        if full_mesh:
+            omega_diff = omega_diff[nghy:nghy + ny_active, nghz:nghz + nz_active]
+        else:
+            omega_diff[-1, :] = omega_diff[-2, :]
         shear_limit = cfl_factor * mindx / (torch.max(omega_diff) + 1e-30)
 
     return shear_limit.item()
