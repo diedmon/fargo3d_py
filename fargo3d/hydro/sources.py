@@ -127,8 +127,11 @@ class Sources:
                 self._viscosity_tensor.compute(fluid)
                 apply_viscosity(fluid, self._viscosity_tensor, self.grid, dt)
 
-        # Substep 2: Velocity update
-        self._substep2(fluid, dt)
+        # FARGO3D runs SubStep2_a/SubStep2_b exactly once. Avoid a second
+        # artificial-viscosity pass here so the source sequence stays aligned
+        # with the C code.
+        if self.params.get('SUBSTEP2', True):
+            self._substep2(fluid, dt)
 
         # Substep 3: Energy update (adiabatic only)
         if not self.isothermal and fluid.energy is not None:
@@ -233,7 +236,7 @@ class Sources:
     
     def _substep2(self, fluid: 'Fluid', dt: float):
         """
-        Substep 2: Update velocities.
+        Substep 2: Apply artificial viscosity once.
         
         Translated from substep2_a.c, substep2_b.c.
         """
