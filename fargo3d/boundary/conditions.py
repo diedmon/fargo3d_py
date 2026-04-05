@@ -201,6 +201,10 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     vz_outer_bc = params.get('VZ_OUTER_BC', outer_boundary).lower()
     vz_zmin_bc = params.get('VZ_ZMIN_BC', zmin_boundary).lower()
     vz_zmax_bc = params.get('VZ_ZMAX_BC', zmax_boundary).lower()
+    energy_inner_bc = params.get('ENERGY_INNER_BC', inner_boundary).lower()
+    energy_outer_bc = params.get('ENERGY_OUTER_BC', outer_boundary).lower()
+    energy_zmin_bc = params.get('ENERGY_ZMIN_BC', zmin_boundary).lower()
+    energy_zmax_bc = params.get('ENERGY_ZMAX_BC', zmax_boundary).lower()
     
     nghy = params.get('NGHY', 3)
     nghz = params.get('NGHZ', 3)
@@ -250,22 +254,10 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     # ========================================
     # Apply VX (azimuthal velocity) boundaries
     # ========================================
-    
-    if vx_inner_bc == 'keplerian3dsphvazimrad':
-        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=True, nghost=nghy)
-    elif vx_inner_bc == 'open':
-        apply_open_y(fluid.vx.data, grid, inner=True, nghost=nghy)
-    elif vx_inner_bc == 'reflecting':
-        apply_reflecting_y(fluid.vx.data, grid, inner=True, nghost=nghy)
-    
-    if vx_outer_bc == 'keplerian3dsphvazimrad':
-        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=False, nghost=nghy)
-    elif vx_outer_bc == 'open':
-        apply_open_y(fluid.vx.data, grid, inner=False, nghost=nghy)
-    elif vx_outer_bc == 'reflecting':
-        apply_reflecting_y(fluid.vx.data, grid, inner=False, nghost=nghy)
-    
-    # Z boundaries for VX
+
+    # FARGO3D boundary.c always applies Z boundaries before Y boundaries.
+    # Preserve that order for every primitive field so corner ghost cells are
+    # populated from the same directional precedence as the C code.
     if vx_zmin_bc == 'keplerian3dsphvazimcol':
         apply_keplerian_3d_sph_vazim_col(fluid.vx.data, grid, params, lower=True, nghost=nghz)
     elif vx_zmin_bc == 'symmetric':
@@ -283,11 +275,40 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         apply_reflecting_z(fluid.vx.data, grid, lower=False, nghost=nghz)
     elif vx_zmax_bc == 'open':
         apply_open_z(fluid.vx.data, grid, lower=False, nghost=nghz)
+
+    if vx_inner_bc == 'keplerian3dsphvazimrad':
+        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=True, nghost=nghy)
+    elif vx_inner_bc == 'open':
+        apply_open_y(fluid.vx.data, grid, inner=True, nghost=nghy)
+    elif vx_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.vx.data, grid, inner=True, nghost=nghy)
+    
+    if vx_outer_bc == 'keplerian3dsphvazimrad':
+        apply_keplerian_3d_sph_vazim_rad(fluid.vx.data, grid, params, inner=False, nghost=nghy)
+    elif vx_outer_bc == 'open':
+        apply_open_y(fluid.vx.data, grid, inner=False, nghost=nghy)
+    elif vx_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.vx.data, grid, inner=False, nghost=nghy)
     
     # ========================================
     # Apply VY (radial velocity) boundaries
     # ========================================
+
+    # Z boundaries for VY (symmetric)
+    if vy_zmin_bc == 'symmetric':
+        apply_symmetric_z(fluid.vy.data, grid, lower=True, nghost=nghz)
+    elif vy_zmin_bc == 'reflecting':
+        apply_reflecting_z(fluid.vy.data, grid, lower=True, nghost=nghz)
+    elif vy_zmin_bc == 'open':
+        apply_open_z(fluid.vy.data, grid, lower=True, nghost=nghz)
     
+    if vy_zmax_bc == 'symmetric':
+        apply_symmetric_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+    elif vy_zmax_bc == 'reflecting':
+        apply_reflecting_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+    elif vy_zmax_bc == 'open':
+        apply_open_z(fluid.vy.data, grid, lower=False, nghost=nghz)
+
     # VY at Y boundaries: ANTISYMMETRIC (zero at boundary)
     if vy_inner_bc == 'antisymmetric':
         apply_antisymmetric_y(fluid.vy.data, grid, inner=True, nghost=nghy)
@@ -303,44 +324,10 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     elif vy_outer_bc == 'reflecting':
         apply_reflecting_y(fluid.vy.data, grid, inner=False, nghost=nghy)
     
-    # Z boundaries for VY (symmetric)
-    if vy_zmin_bc == 'symmetric':
-        apply_symmetric_z(fluid.vy.data, grid, lower=True, nghost=nghz)
-    elif vy_zmin_bc == 'reflecting':
-        apply_reflecting_z(fluid.vy.data, grid, lower=True, nghost=nghz)
-    elif vy_zmin_bc == 'open':
-        apply_open_z(fluid.vy.data, grid, lower=True, nghost=nghz)
-    
-    if vy_zmax_bc == 'symmetric':
-        apply_symmetric_z(fluid.vy.data, grid, lower=False, nghost=nghz)
-    elif vy_zmax_bc == 'reflecting':
-        apply_reflecting_z(fluid.vy.data, grid, lower=False, nghost=nghz)
-    elif vy_zmax_bc == 'open':
-        apply_open_z(fluid.vy.data, grid, lower=False, nghost=nghz)
-    
     # ========================================
     # Apply VZ (vertical velocity) boundaries
     # ========================================
-    
-    # Y boundaries for VZ
-    if vz_inner_bc == 'symmetric':
-        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
-    elif vz_inner_bc == 'open':
-        apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
-    elif vz_inner_bc == 'reflecting':
-        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
-    elif vz_inner_bc == 'antisymmetric':
-        apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
 
-    if vz_outer_bc == 'symmetric':
-        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
-    elif vz_outer_bc == 'open':
-        apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
-    elif vz_outer_bc == 'reflecting':
-        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
-    elif vz_outer_bc == 'antisymmetric':
-        apply_antisymmetric_y(fluid.vz.data, grid, inner=False, nghost=nghy)
-    
     # Z boundaries for VZ: ANTISYMMETRIC (zero at midplane)
     # Use proper antisymmetric boundary: |-a|0|a|
     if vz_zmin_bc == 'antisymmetric':
@@ -361,19 +348,46 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
         apply_reflecting_z(fluid.vz.data, grid, lower=False, nghost=nghz)
     elif vz_zmax_bc == 'open':
         apply_open_z(fluid.vz.data, grid, lower=False, nghost=nghz)
+
+    # Y boundaries for VZ
+    if vz_inner_bc == 'symmetric':
+        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'open':
+        apply_open_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'reflecting':
+        apply_reflecting_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+    elif vz_inner_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vz.data, grid, inner=True, nghost=nghy)
+
+    if vz_outer_bc == 'symmetric':
+        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'open':
+        apply_open_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'reflecting':
+        apply_reflecting_y(fluid.vz.data, grid, inner=False, nghost=nghy)
+    elif vz_outer_bc == 'antisymmetric':
+        apply_antisymmetric_y(fluid.vz.data, grid, inner=False, nghost=nghy)
     
     # ========================================
     # Apply ENERGY boundary conditions (if present)
     # ========================================
     if fluid.energy is not None:
-        apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
-        apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
-        if zmin_boundary == 'reflecting':
+        if energy_inner_bc == 'open':
+            apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+        elif energy_inner_bc == 'reflecting':
+            apply_reflecting_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+
+        if energy_outer_bc == 'open':
+            apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+        elif energy_outer_bc == 'reflecting':
+            apply_reflecting_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+
+        if energy_zmin_bc == 'reflecting' or energy_zmin_bc == 'symmetric':
             apply_reflecting_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         
-        if zmax_boundary == 'reflecting' or zmax_boundary == 'symmetric':
+        if energy_zmax_bc == 'reflecting' or energy_zmax_bc == 'symmetric':
             apply_reflecting_z(fluid.energy.data, grid, lower=False, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=False, nghost=nghz)

@@ -1855,7 +1855,11 @@ def _vanleer_z_b(q, slope, vz, zone_size_z, dt):
         qs: Upwinded interface values (nx, ny, nz)
     """
     nx, ny, nz = q.shape
-    qs = torch.zeros_like(q)
+    # FARGO3D only overwrites the interior staggered interfaces here. Keep the
+    # untouched layers seeded from the cell-centered state instead of forcing
+    # them to zero so the boundary fluxes remain closer to the C scratch-field
+    # behavior.
+    qs = q.clone()
     
     # Get q[k-1]
     q_km1 = torch.zeros_like(q)
@@ -2036,7 +2040,11 @@ def _vanleer_y_b(q, slope, vy, zone_size_y, dt):
     EXACT match to FARGO3D's VanLeerY_b.c
     """
     nx, ny, nz = q.shape
-    qs = torch.zeros_like(q)
+    # FARGO3D only overwrites the interior staggered interfaces here. Keep the
+    # untouched layers seeded from the cell-centered state instead of forcing
+    # them to zero so the boundary fluxes remain closer to the C scratch-field
+    # behavior.
+    qs = q.clone()
     
     # Get q[j-1]
     q_jm1 = torch.zeros_like(q)

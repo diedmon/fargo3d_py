@@ -40,6 +40,40 @@ MSTAR = 1.0      # Central star mass
 R0 = 1.0         # Reference radius
 
 
+P3DISO_BOUNDARY_SPEC = {
+    "Density": {
+        "Ymin": "KEPLERIAN3DSPHDENSRAD",
+        "Ymax": "KEPLERIAN3DSPHDENSRAD",
+        "Zmin": "KEPLERIAN3DSPHDENSCOL",
+        "Zmax": "SYMMETRIC",
+    },
+    "Vx": {
+        "Ymin": "KEPLERIAN3DSPHVAZIMRAD",
+        "Ymax": "KEPLERIAN3DSPHVAZIMRAD",
+        "Zmin": "KEPLERIAN3DSPHVAZIMCOL",
+        "Zmax": "SYMMETRIC",
+    },
+    "Vy": {
+        "Ymin": "ANTISYMMETRIC",
+        "Ymax": "ANTISYMMETRIC",
+        "Zmin": "SYMMETRIC",
+        "Zmax": "SYMMETRIC",
+    },
+    "Vz": {
+        "Ymin": "SYMMETRIC",
+        "Ymax": "SYMMETRIC",
+        "Zmin": "ANTISYMMETRIC",
+        "Zmax": "ANTISYMMETRIC",
+    },
+    "Energy": {
+        "Ymin": "OPEN",
+        "Ymax": "OPEN",
+        "Zmin": "REFLECTING",
+        "Zmax": "REFLECTING",
+    },
+}
+
+
 def get_p3diso_config() -> Dict[str, Any]:
     """
     Get the p3diso simulation configuration as a dictionary.
@@ -84,13 +118,6 @@ def get_p3diso_config() -> Dict[str, Any]:
         'OMEGAFRAME': 1.0,                      # Frame rotation rate
         'FRAME': 'F',                           # Frame type (F=Fixed)
         'INDIRECTTERM': False,                  # Include indirect term
-        
-        # Boundary conditions.
-        # Field-specific ghost fills are applied below from p3diso.bound.
-        'INNERBOUNDARY': 'open',
-        'OUTERBOUNDARY': 'open',
-        'ZMINBOUNDARY': 'reflecting',
-        'ZMAXBOUNDARY': 'reflecting',
         
         # Stockholm damping.
         # These values are inherited by FARGO3D from std/stdpar.par because
@@ -867,7 +894,7 @@ def init_p3diso_conditions(sim: Simulation, adiabatic: bool = False):
 
 def get_boundary_config() -> Dict[str, Dict[str, str]]:
     """
-    Get the p3diso boundary conditions as a dictionary.
+    Get the field-specific p3diso boundary conditions as a dictionary.
 
     This must match the reference FARGO3D setup file:
     `fargo3d/setups/p3diso/p3diso.bound`
@@ -876,30 +903,8 @@ def get_boundary_config() -> Dict[str, Dict[str, str]]:
         Dictionary mapping fields to their boundary conditions
     """
     return {
-        'Density': {
-            'Ymin': 'KEPLERIAN3DSPHDENSRAD',
-            'Ymax': 'KEPLERIAN3DSPHDENSRAD',
-            'Zmin': 'KEPLERIAN3DSPHDENSCOL',
-            'Zmax': 'SYMMETRIC',
-        },
-        'Vx': {
-            'Ymin': 'KEPLERIAN3DSPHVAZIMRAD',
-            'Ymax': 'KEPLERIAN3DSPHVAZIMRAD',
-            'Zmin': 'KEPLERIAN3DSPHVAZIMCOL',
-            'Zmax': 'SYMMETRIC',
-        },
-        'Vy': {
-            'Ymin': 'ANTISYMMETRIC',
-            'Ymax': 'ANTISYMMETRIC',
-            'Zmin': 'SYMMETRIC',
-            'Zmax': 'SYMMETRIC',
-        },
-        'Vz': {
-            'Ymin': 'SYMMETRIC',
-            'Ymax': 'SYMMETRIC',
-            'Zmin': 'ANTISYMMETRIC',
-            'Zmax': 'ANTISYMMETRIC',
-        },
+        field_name: dict(boundaries)
+        for field_name, boundaries in P3DISO_BOUNDARY_SPEC.items()
     }
 
 
@@ -911,13 +916,14 @@ def apply_boundary_config(sim: Simulation):
         sim: Simulation object
     """
     bound_config = get_boundary_config()
-    
+
     # Map field names to parameter keys
     field_mapping = {
         'Density': 'DENS',
         'Vx': 'VX',
         'Vy': 'VY',
         'Vz': 'VZ',
+        'Energy': 'ENERGY',
     }
     boundary_mapping = {
         'Ymin': 'INNER_BC',
