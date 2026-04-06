@@ -20,7 +20,6 @@ from .algorithm import (
     compute_residual_velocity,
 )
 from .vmed import ComputeVmed
-from .shift import AdvectShift
 
 __all__ = [
     "fargo_step",
@@ -29,5 +28,4 @@ __all__ = [
     "advect_shift",
     "compute_residual_velocity",
     "ComputeVmed",
-    "AdvectShift",
 ]
