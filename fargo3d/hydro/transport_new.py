@@ -68,6 +68,16 @@ def _as_torch_transport_field(field):
     return torch.from_numpy(field)
 
 
+def _require_exact_transport():
+    """Fail fast when the exact FARGO3D transport path is unavailable."""
+    if not HAS_TORCH:
+        raise RuntimeError(
+            "transport_new requires PyTorch for exact FARGO3D transport. "
+            "The legacy pure-NumPy CPU fallback was removed because it does "
+            "not match FARGO3D's conservative transport operators."
+        )
+
+
 def _transport_z_momentum_exact(fluid: 'Fluid', grid: 'Grid', dt: float, rho, vz, isothermal: bool = True):
     """Exact FARGO3D Z transport on torch tensors (CPU or GPU)."""
     from .transport import (
@@ -237,22 +247,10 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, isothermal: bo
     vz = fluid.vz_temp.data
     rho = fluid.density.data
 
-    if HAS_TORCH:
-        rho_t = _as_torch_transport_field(rho)
-        vz_t = _as_torch_transport_field(vz)
-        _transport_z_momentum_exact(fluid, grid, dt, rho_t, vz_t, isothermal=isothermal)
-    else:
-        # Legacy fallback when torch is unavailable.
-        _transport_field_z_cpu(fluid.density.data, vz, grid, dt)
-        fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        _transport_field_z_cpu(fluid.mpx.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mmx.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mpy.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mmy.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mpz.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mmz.data, vz, grid, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_z_cpu(fluid.energy.data, vz, grid, dt)
+    _require_exact_transport()
+    rho_t = _as_torch_transport_field(rho)
+    vz_t = _as_torch_transport_field(vz)
+    _transport_z_momentum_exact(fluid, grid, dt, rho_t, vz_t, isothermal=isothermal)
 
 
 def _transport_field_z_gpu(field, vz, grid, dt):
@@ -279,45 +277,6 @@ def _transport_field_z_gpu(field, vz, grid, dt):
     _update_density_z_fargo3d_exact(field, qs, vz, surf_z, cell_volume, dt)
 
 
-def _transport_field_z_cpu(field, vz, grid, dt):
-    """Simple upwind transport for CPU."""
-    nx, ny, nz = field.shape
-    nghz = getattr(grid, 'nghz', 3)
-    
-    # Get cell sizes
-    if len(grid.dz) >= nz:
-        dz = grid.dz
-    else:
-        dz_active = grid.dz[nghz:nghz + grid.nz]
-        dz_left = [dz_active[0]] * nghz
-        dz_right = [dz_active[-1]] * nghz
-        dz = np.concatenate([dz_left, dz_active, dz_right])
-    
-    field_new = field.copy()
-    for k in range(nz):
-        kp1 = min(k + 1, nz - 1)
-        km1 = max(k - 1, 0)
-        
-        for i in range(nx):
-            for j in range(ny):
-                # Right flux
-                if vz[i, j, k] > 0:
-                    flux_right = vz[i, j, k] * field[i, j, k]
-                else:
-                    flux_right = vz[i, j, k] * field[i, j, kp1]
-                
-                # Left flux
-                vz_km1 = vz[i, j, km1]
-                if vz_km1 > 0:
-                    flux_left = vz_km1 * field[i, j, km1]
-                else:
-                    flux_left = vz_km1 * field[i, j, k]
-                
-                field_new[i, j, k] = field[i, j, k] - dt * (flux_right - flux_left) / dz[k]
-    
-    field[:] = field_new
-
-
 def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, isothermal: bool = True):
     """
     Transport ALL momentum fields and density in Y direction using Van Leer.
@@ -333,22 +292,10 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, isothermal: bo
     vy = fluid.vy_temp.data
     rho = fluid.density.data
 
-    if HAS_TORCH:
-        rho_t = _as_torch_transport_field(rho)
-        vy_t = _as_torch_transport_field(vy)
-        _transport_y_momentum_exact(fluid, grid, dt, rho_t, vy_t, isothermal=isothermal)
-    else:
-        # Legacy fallback when torch is unavailable.
-        _transport_field_y_cpu(fluid.density.data, vy, grid, dt)
-        fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        _transport_field_y_cpu(fluid.mpx.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mmx.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mpy.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mmy.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mpz.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mmz.data, vy, grid, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_y_cpu(fluid.energy.data, vy, grid, dt)
+    _require_exact_transport()
+    rho_t = _as_torch_transport_field(rho)
+    vy_t = _as_torch_transport_field(vy)
+    _transport_y_momentum_exact(fluid, grid, dt, rho_t, vy_t, isothermal=isothermal)
 
 
 def _transport_field_y_gpu(field, vy, grid, dt):
@@ -371,45 +318,6 @@ def _transport_field_y_gpu(field, vy, grid, dt):
     _update_density_y_fargo3d_exact(field, qs, vy, surf_y, cell_volume, dt)
 
 
-def _transport_field_y_cpu(field, vy, grid, dt):
-    """Simple upwind transport for CPU."""
-    nx, ny, nz = field.shape
-    nghy = getattr(grid, 'nghy', 3)
-    
-    # Get cell sizes
-    if len(grid.dy) >= ny:
-        dy = grid.dy
-    else:
-        dy_active = grid.dy[nghy:nghy + grid.ny]
-        dy_left = [dy_active[0]] * nghy
-        dy_right = [dy_active[-1]] * (ny - nghy - grid.ny)
-        dy = np.concatenate([dy_left, dy_active, dy_right])
-    
-    field_new = field.copy()
-    for j in range(ny):
-        jp1 = min(j + 1, ny - 1)
-        jm1 = max(j - 1, 0)
-        
-        for i in range(nx):
-            for k in range(nz):
-                # Right flux
-                if vy[i, j, k] > 0:
-                    flux_right = vy[i, j, k] * field[i, j, k]
-                else:
-                    flux_right = vy[i, j, k] * field[i, jp1, k]
-                
-                # Left flux
-                vy_jm1 = vy[i, jm1, k]
-                if vy_jm1 > 0:
-                    flux_left = vy_jm1 * field[i, jm1, k]
-                else:
-                    flux_left = vy_jm1 * field[i, j, k]
-                
-                field_new[i, j, k] = field[i, j, k] - dt * (flux_right - flux_left) / dy[j]
-    
-    field[:] = field_new
-
-
 def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, isothermal: bool = True):
     """
     Transport all X-advection quantities using the FARGO residual velocity.
@@ -430,23 +338,10 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, i
     
     rho = fluid.density.data
 
-    if HAS_TORCH:
-        rho_t = _as_torch_transport_field(rho)
-        vx_t = _as_torch_transport_field(vx_adv)
-        _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=False)
-    else:
-        # Legacy fallback when torch is unavailable.
-        dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / grid.nx
-        _transport_field_x_cpu(fluid.density.data, vx_adv, dx, dt)
-        fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        _transport_field_x_cpu(fluid.mpx.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmx.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mpy.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmy.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mpz.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_x_cpu(fluid.energy.data, vx_adv, dx, dt)
+    _require_exact_transport()
+    rho_t = _as_torch_transport_field(rho)
+    vx_t = _as_torch_transport_field(vx_adv)
+    _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=False)
 
 
 def _transport_field_x_gpu(field, vx, grid, dt):
@@ -591,51 +486,10 @@ def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=Non
 
     rho = fluid.density.data
 
-    if HAS_TORCH:
-        rho_t = _as_torch_transport_field(rho)
-        vx_t = _as_torch_transport_field(vx_adv)
-        _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=True)
-    else:
-        dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / grid.nx
-        _transport_field_x_cpu(fluid.density.data, vx_adv, dx, dt)
-        fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        _transport_field_x_cpu(fluid.mpx.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmx.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mpy.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmy.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mpz.data, vx_adv, dx, dt)
-        _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_x_cpu(fluid.energy.data, vx_adv, dx, dt)
-
-
-def _transport_field_x_cpu(field, vx, dx, dt):
-    """Simple upwind transport for CPU (periodic in X)."""
-    nx, ny, nz = field.shape
-    field_new = field.copy()
-    
-    for i in range(nx):
-        ip1 = (i + 1) % nx
-        im1 = (i - 1) % nx
-        
-        for j in range(ny):
-            for k in range(nz):
-                # Right flux
-                if vx[i, j, k] > 0:
-                    flux_right = vx[i, j, k] * field[i, j, k]
-                else:
-                    flux_right = vx[i, j, k] * field[ip1, j, k]
-                
-                # Left flux
-                vx_im1 = vx[im1, j, k]
-                if vx_im1 > 0:
-                    flux_left = vx_im1 * field[im1, j, k]
-                else:
-                    flux_left = vx_im1 * field[i, j, k]
-                
-                field_new[i, j, k] = field[i, j, k] - dt * (flux_right - flux_left) / dx
-    
-    field[:] = field_new
+    _require_exact_transport()
+    rho_t = _as_torch_transport_field(rho)
+    vx_t = _as_torch_transport_field(vx_adv)
+    _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=True)
 
 
 class Transport:

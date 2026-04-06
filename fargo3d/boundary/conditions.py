@@ -309,7 +309,7 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     elif vy_zmax_bc == 'open':
         apply_open_z(fluid.vy.data, grid, lower=False, nghost=nghz)
 
-    # VY at Y boundaries: ANTISYMMETRIC (zero at boundary)
+    # VY at Y boundaries: ANTISYMMETRIC on the staggered null face
     if vy_inner_bc == 'antisymmetric':
         apply_antisymmetric_y(fluid.vy.data, grid, inner=True, nghost=nghy)
     elif vy_inner_bc == 'open':
@@ -1173,9 +1173,9 @@ def apply_antisymmetric_y(
 
     Pattern: |-a|0|a| for staggered fields
     This means:
-    - Ghost cells: -a (negative of mirrored active cells)
-    - Boundary active cell (j=nghy): 0 (zero)
-    - Interior active cells: a (original values)
+    - Ghost cells: -a (negative of mirrored interior faces)
+    - Staggered null face at the boundary: 0
+    - Interior staggered faces: a (original values)
     """
     nx, ny, nz = field.shape
     nghy = getattr(grid, 'nghy', nghost)
@@ -1186,7 +1186,7 @@ def apply_antisymmetric_y(
         # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
             if inner:
-                # Set boundary active cell (j=nghy) to ZERO
+                # Set the inner staggered null face to ZERO
                 field[:, nghy, :] = 0.0
                 
                 # Set ghost cells to negative of mirrored active cells
@@ -1196,18 +1196,19 @@ def apply_antisymmetric_y(
                     if j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
             else:
-                j_start = nghy + grid_ny
-                # Set boundary active cell (j=j_start-1) to ZERO
-                field[:, j_start - 1, :] = 0.0
-                
-                # Set ghost cells to negative of mirrored active cells
-                for j in range(j_start, ny):
-                    j_src = 2 * j_start - j - 2
+                j_null = nghy + grid_ny
+                # C boundparser writes the staggered null face at j=nghy+ny.
+                field[:, j_null, :] = 0.0
+
+                # The outer staggered side has nghy-1 ghost faces:
+                # j = j_null + 1 .. ny-1 mirrored from j = j_null - 1 .. down.
+                for j in range(j_null + 1, ny):
+                    j_src = 2 * j_null - j
                     if j_src >= 0:
                         field[:, j, :] = -field[:, j_src, :]
         else:
             if inner:
-                # Set boundary active cell to ZERO
+                # Set the inner staggered null face to ZERO
                 field[:, nghost, :] = 0.0
                 
                 # Set ghost cells to negative of mirrored active cells
@@ -1216,12 +1217,11 @@ def apply_antisymmetric_y(
                     if j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
             else:
-                # Set boundary active cell to ZERO
-                field[:, ny - nghost - 1, :] = 0.0
-                
-                # Set ghost cells to negative of mirrored active cells
-                for j in range(ny - nghost, ny):
-                    j_src = 2 * (ny - nghost) - j - 2
+                j_null = ny - nghost
+                field[:, j_null, :] = 0.0
+
+                for j in range(j_null + 1, ny):
+                    j_src = 2 * j_null - j
                     if j_src >= 0:
                         field[:, j, :] = -field[:, j_src, :]
     else:
@@ -1234,10 +1234,10 @@ def apply_antisymmetric_y(
                     if j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
             else:
-                j_start = nghy + grid_ny
-                field[:, j_start - 1, :] = 0.0
-                for j in range(j_start, ny):
-                    j_src = 2 * (j_start - 1) - j
+                j_null = nghy + grid_ny
+                field[:, j_null, :] = 0.0
+                for j in range(j_null + 1, ny):
+                    j_src = 2 * j_null - j
                     if 0 <= j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
         else:
@@ -1248,9 +1248,10 @@ def apply_antisymmetric_y(
                     if j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
             else:
-                field[:, ny - nghost - 1, :] = 0.0
-                for j in range(ny - nghost, ny):
-                    j_src = 2 * (ny - nghost - 1) - j
+                j_null = ny - nghost
+                field[:, j_null, :] = 0.0
+                for j in range(j_null + 1, ny):
+                    j_src = 2 * j_null - j
                     if 0 <= j_src < ny:
                         field[:, j, :] = -field[:, j_src, :]
 
@@ -1589,9 +1590,9 @@ def apply_antisymmetric_z(
 
     Pattern: |-a|0|a| for staggered fields (like Vz)
     This means:
-    - Ghost cells: -a (negative of mirrored active cells)
-    - Boundary active cell (k=nghz or k=k_start-1): 0 (zero)
-    - Interior active cells: a (original values)
+    - Ghost cells: -a (negative of mirrored interior faces)
+    - Staggered null face at the boundary: 0
+    - Interior staggered faces: a (original values)
     """
     nx, ny, nz = field.shape
     nghz = getattr(grid, 'nghz', nghost)
@@ -1602,7 +1603,7 @@ def apply_antisymmetric_z(
         # FULLY VECTORIZED GPU implementation
         if has_ghost_cells:
             if lower:
-                # Set boundary active cell (k=nghz) to ZERO
+                # Set the lower staggered null face to ZERO
                 field[:, :, nghz] = 0.0
                 
                 # Set ghost cells to negative of mirrored active cells
@@ -1611,18 +1612,18 @@ def apply_antisymmetric_z(
                     if k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
             else:
-                k_start = nghz + grid_nz
-                # Set boundary active cell (k=k_start-1) to ZERO
-                field[:, :, k_start - 1] = 0.0
-                
-                # Set ghost cells to negative of mirrored active cells
-                for k in range(k_start, nz):
-                    k_src = 2 * k_start - k - 2
+                k_null = nghz + grid_nz
+                # C boundparser writes the staggered null face at k=nghz+nz.
+                field[:, :, k_null] = 0.0
+
+                # The upper staggered side has nghz-1 ghost faces.
+                for k in range(k_null + 1, nz):
+                    k_src = 2 * k_null - k
                     if k_src >= 0:
                         field[:, :, k] = -field[:, :, k_src]
         else:
             if lower:
-                # Set boundary active cell to ZERO
+                # Set the lower staggered null face to ZERO
                 field[:, :, nghost] = 0.0
                 
                 # Set ghost cells to negative of mirrored active cells
@@ -1631,19 +1632,18 @@ def apply_antisymmetric_z(
                     if k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
             else:
-                # Set boundary active cell to ZERO
-                field[:, :, nz - nghost - 1] = 0.0
-                
-                # Set ghost cells to negative of mirrored active cells
-                for k in range(nz - nghost, nz):
-                    k_src = 2 * (nz - nghost) - k - 2
+                k_null = nz - nghost
+                field[:, :, k_null] = 0.0
+
+                for k in range(k_null + 1, nz):
+                    k_src = 2 * k_null - k
                     if k_src >= 0:
                         field[:, :, k] = -field[:, :, k_src]
     else:
         # CPU implementation
         if has_ghost_cells:
             if lower:
-                # Set boundary active cell to ZERO
+                # Set the lower staggered null face to ZERO
                 field[:, :, nghz] = 0.0
                 
                 for k in range(nghz):
@@ -1651,12 +1651,11 @@ def apply_antisymmetric_z(
                     if k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
             else:
-                k_start = nghz + grid_nz
-                # Set boundary active cell to ZERO
-                field[:, :, k_start - 1] = 0.0
-                
-                for k in range(k_start, nz):
-                    k_src = 2 * k_start - k - 2
+                k_null = nghz + grid_nz
+                field[:, :, k_null] = 0.0
+
+                for k in range(k_null + 1, nz):
+                    k_src = 2 * k_null - k
                     if 0 <= k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
         else:
@@ -1668,10 +1667,11 @@ def apply_antisymmetric_z(
                     if k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
             else:
-                field[:, :, nz - nghost - 1] = 0.0
-                
-                for k in range(nz - nghost, nz):
-                    k_src = 2 * (nz - nghost - 1) - k
+                k_null = nz - nghost
+                field[:, :, k_null] = 0.0
+
+                for k in range(k_null + 1, nz):
+                    k_src = 2 * k_null - k
                     if 0 <= k_src < nz:
                         field[:, :, k] = -field[:, :, k_src]
 
