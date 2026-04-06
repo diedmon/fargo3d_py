@@ -268,8 +268,8 @@ def _transport_field_z_gpu(field, vz, grid, dt):
     dtype = field.dtype
     
     # Get zone sizes and volumes
-    zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid)
-    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid)
+    zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid, device=device, dtype=dtype)
+    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid, device=device, dtype=dtype)
     
     # Van Leer transport
     slope = _vanleer_z_a(field, zone_size_z)
@@ -309,8 +309,8 @@ def _transport_field_y_gpu(field, vy, grid, dt):
     )
     
     # Get zone sizes and volumes
-    zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid)
-    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid)
+    zone_size_x, zone_size_y, zone_size_z = _compute_zone_sizes_full(grid, device=device, dtype=dtype)
+    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid, device=device, dtype=dtype)
     
     # Van Leer transport
     slope = _vanleer_y_a(field, zone_size_y)
@@ -349,7 +349,7 @@ def _transport_field_x_gpu(field, vx, grid, dt):
     from .transport import _update_density_x_fargo3d, _compute_volumes_and_surfaces_full
     
     # Get volumes and surfaces for full field
-    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid)
+    cell_volume, surf_x, surf_y, surf_z = _compute_volumes_and_surfaces_full(grid, device=field.device, dtype=field.dtype)
     
     # Update using Van Leer (periodic in X)
     _update_density_x_fargo3d(field, vx, surf_x, cell_volume, dt)
@@ -359,8 +359,7 @@ def _compute_x_vanleer_interface_states_gpu(q, vx, grid, dt):
     """Compute exact FARGO3D VanLeerX_b interface states on the full X mesh."""
     from .transport import _compute_zone_sizes_full
 
-    zone_size_x, _, _ = _compute_zone_sizes_full(grid)
-    zone_size_x = zone_size_x.to(device=q.device, dtype=q.dtype)
+    zone_size_x, _, _ = _compute_zone_sizes_full(grid, device=q.device, dtype=q.dtype)
 
     q_im1 = torch.roll(q, 1, dims=0)
     q_ip1 = torch.roll(q, -1, dims=0)
@@ -393,7 +392,7 @@ def _transport_field_x_quantity_vanleer_gpu(field, rho_old, dens_star, vx, grid,
     """Apply exact FARGO3D TransportX(Q!=Density) using VanLeerX on Q/rho."""
     from .transport import _compute_volumes_and_surfaces_full
 
-    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid)
+    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid, device=field.device, dtype=field.dtype)
     div_rho = field / (rho_old + 1e-30)
     qs = _compute_x_vanleer_interface_states_gpu(div_rho, vx, grid, dt)
     qs_ip1 = torch.roll(qs, -1, dims=0)
@@ -407,8 +406,7 @@ def _compute_x_ppa_interface_states_gpu(q, vx, grid, dt):
     """Compute FARGO3D VanLeerX_PPA interface states on the full X mesh."""
     from .transport import _compute_zone_sizes_full
 
-    zone_size_x, _, _ = _compute_zone_sizes_full(grid)
-    zone_size_x = zone_size_x.to(device=q.device, dtype=q.dtype)
+    zone_size_x, _, _ = _compute_zone_sizes_full(grid, device=q.device, dtype=q.dtype)
 
     q_im1 = torch.roll(q, 1, dims=0)
     q_ip1 = torch.roll(q, -1, dims=0)
@@ -458,7 +456,7 @@ def _update_density_x_exact_gpu(rho, dens_star, vx, grid, dt):
     """Apply FARGO3D UpdateDensityX with precomputed interface density."""
     from .transport import _compute_volumes_and_surfaces_full
 
-    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid)
+    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid, device=rho.device, dtype=rho.dtype)
     dens_star_ip1 = torch.roll(dens_star, -1, dims=0)
     vx_ip1 = torch.roll(vx, -1, dims=0)
 
@@ -469,7 +467,7 @@ def _transport_field_x_quantity_ppa_gpu(field, rho_old, dens_star, vx, grid, dt)
     """Apply FARGO3D TransportX(Q!=Density) using VanLeerX_PPA on Q/rho."""
     from .transport import _compute_volumes_and_surfaces_full
 
-    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid)
+    cell_volume, surf_x, _, _ = _compute_volumes_and_surfaces_full(grid, device=field.device, dtype=field.dtype)
     div_rho = field / (rho_old + 1e-30)
     qs = _compute_x_ppa_interface_states_gpu(div_rho, vx, grid, dt)
     qs_ip1 = torch.roll(qs, -1, dims=0)

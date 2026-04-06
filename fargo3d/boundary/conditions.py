@@ -208,6 +208,13 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     
     nghy = params.get('NGHY', 3)
     nghz = params.get('NGHZ', 3)
+
+    def _has_explicit_param(name: str) -> bool:
+        if hasattr(params, "params") and isinstance(params.params, dict):
+            return name in params.params
+        if isinstance(params, dict):
+            return name in params
+        return False
     
     # ========================================
     # Apply DENSITY boundary conditions
@@ -371,7 +378,20 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     # ========================================
     # Apply ENERGY boundary conditions (if present)
     # ========================================
-    if fluid.energy is not None:
+    explicit_energy_bc = any(
+        _has_explicit_param(name)
+        for name in (
+            'ENERGY_INNER_BC',
+            'ENERGY_OUTER_BC',
+            'ENERGY_ZMIN_BC',
+            'ENERGY_ZMAX_BC',
+        )
+    )
+
+    # Match FARGO3D's generated setup boundary code: if Energy is not listed in
+    # the setup .bound file, no boundary kernel is generated for it, so the
+    # field is left untouched here.
+    if fluid.energy is not None and explicit_energy_bc:
         if energy_inner_bc == 'open':
             apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
         elif energy_inner_bc == 'symmetric':
@@ -1408,21 +1428,24 @@ def apply_reflecting_y(
                 src_indices = 2 * nghy - 1 - j_indices
                 field[:, :nghy, :] = field[:, src_indices, :]
             else:
-                j_start = nghy + grid_ny
-                j_indices = torch.arange(j_start, ny, device=field.device)
-                src_indices = 2 * (j_start - 1) - j_indices
+                # Match the outer staggered null face convention used by the
+                # generated FARGO3D boundary code: j_null = nghy + ny_active.
+                j_null = nghy + grid_ny
+                j_indices = torch.arange(j_null, ny, device=field.device)
+                src_indices = 2 * j_null - 1 - j_indices
                 src_indices = torch.clamp(src_indices, 0, ny - 1)
-                field[:, j_start:ny, :] = field[:, src_indices, :]
+                field[:, j_null:ny, :] = field[:, src_indices, :]
         else:
             if inner:
                 j_indices = torch.arange(nghost, device=field.device)
                 src_indices = 2 * nghost - 1 - j_indices
                 field[:, :nghost, :] = field[:, src_indices, :]
             else:
-                j_indices = torch.arange(ny - nghost, ny, device=field.device)
-                src_indices = 2 * (ny - nghost - 1) - j_indices
+                j_null = ny - nghost
+                j_indices = torch.arange(j_null, ny, device=field.device)
+                src_indices = 2 * j_null - 1 - j_indices
                 src_indices = torch.clamp(src_indices, 0, ny - 1)
-                field[:, ny - nghost:ny, :] = field[:, src_indices, :]
+                field[:, j_null:ny, :] = field[:, src_indices, :]
     else:
         # CPU implementation
         if has_ghost_cells:
@@ -1431,9 +1454,9 @@ def apply_reflecting_y(
                     j_src = 2 * nghy - 1 - j
                     field[:, j, :] = field[:, j_src, :]
             else:
-                j_start = nghy + grid_ny
-                for j in range(j_start, ny):
-                    j_src = 2 * (j_start - 1) - j
+                j_null = nghy + grid_ny
+                for j in range(j_null, ny):
+                    j_src = 2 * j_null - 1 - j
                     if 0 <= j_src < ny:
                         field[:, j, :] = field[:, j_src, :]
         else:
@@ -1442,8 +1465,9 @@ def apply_reflecting_y(
                     j_src = 2 * nghost - 1 - j
                     field[:, j, :] = field[:, j_src, :]
             else:
-                for j in range(ny - nghost, ny):
-                    j_src = 2 * (ny - nghost - 1) - j
+                j_null = ny - nghost
+                for j in range(j_null, ny):
+                    j_src = 2 * j_null - 1 - j
                     if 0 <= j_src < ny:
                         field[:, j, :] = field[:, j_src, :]
 
@@ -1538,21 +1562,24 @@ def apply_reflecting_z(
                 src_indices = 2 * nghz - 1 - k_indices
                 field[:, :, :nghz] = field[:, :, src_indices]
             else:
-                k_start = nghz + grid_nz
-                k_indices = torch.arange(k_start, nz, device=field.device)
-                src_indices = 2 * (k_start - 1) - k_indices
+                # Match the outer staggered null face convention used by the
+                # generated FARGO3D boundary code: k_null = nghz + nz_active.
+                k_null = nghz + grid_nz
+                k_indices = torch.arange(k_null, nz, device=field.device)
+                src_indices = 2 * k_null - 1 - k_indices
                 src_indices = torch.clamp(src_indices, 0, nz - 1)
-                field[:, :, k_start:nz] = field[:, :, src_indices]
+                field[:, :, k_null:nz] = field[:, :, src_indices]
         else:
             if lower:
                 k_indices = torch.arange(nghost, device=field.device)
                 src_indices = 2 * nghost - 1 - k_indices
                 field[:, :, :nghost] = field[:, :, src_indices]
             else:
-                k_indices = torch.arange(nz - nghost, nz, device=field.device)
-                src_indices = 2 * (nz - nghost - 1) - k_indices
+                k_null = nz - nghost
+                k_indices = torch.arange(k_null, nz, device=field.device)
+                src_indices = 2 * k_null - 1 - k_indices
                 src_indices = torch.clamp(src_indices, 0, nz - 1)
-                field[:, :, nz - nghost:nz] = field[:, :, src_indices]
+                field[:, :, k_null:nz] = field[:, :, src_indices]
     else:
         # CPU implementation
         if has_ghost_cells:
@@ -1561,9 +1588,9 @@ def apply_reflecting_z(
                     k_src = 2 * nghz - 1 - k
                     field[:, :, k] = field[:, :, k_src]
             else:
-                k_start = nghz + grid_nz
-                for k in range(k_start, nz):
-                    k_src = 2 * (k_start - 1) - k
+                k_null = nghz + grid_nz
+                for k in range(k_null, nz):
+                    k_src = 2 * k_null - 1 - k
                     if 0 <= k_src < nz:
                         field[:, :, k] = field[:, :, k_src]
         else:
@@ -1572,8 +1599,9 @@ def apply_reflecting_z(
                     k_src = 2 * nghost - 1 - k
                     field[:, :, k] = field[:, :, k_src]
             else:
-                for k in range(nz - nghost, nz):
-                    k_src = 2 * (nz - nghost - 1) - k
+                k_null = nz - nghost
+                for k in range(k_null, nz):
+                    k_src = 2 * k_null - 1 - k
                     if 0 <= k_src < nz:
                         field[:, :, k] = field[:, :, k_src]
 

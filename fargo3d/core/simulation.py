@@ -300,6 +300,13 @@ class Simulation:
         """Set the coordinate system."""
         if hasattr(self, 'grid'):
             self.grid.coordsys = value
+            # Rebuild geometry-dependent arrays when the coordinate system
+            # changes after grid construction.
+            self.grid._init_sizes()
+            self.grid._init_volumes()
+            for attr in list(vars(self.grid)):
+                if attr.startswith('_geom_cache_'):
+                    delattr(self.grid, attr)
         else:
             self._pending_coordsys = value
     
@@ -319,13 +326,17 @@ class Simulation:
         nz = self.params.get("NZ", 64)
         
         # Get coordinate system
-        coord_str = self.params.get("COORDINATESYSTEM", "cylindrical").lower()
-        if coord_str == "cartesian":
-            coordsys = CoordinateSystem.CARTESIAN
-        elif coord_str == "spherical":
-            coordsys = CoordinateSystem.SPHERICAL
+        pending_coordsys = getattr(self, "_pending_coordsys", None)
+        if pending_coordsys is not None:
+            coordsys = pending_coordsys
         else:
-            coordsys = CoordinateSystem.CYLINDRICAL
+            coord_str = str(self.params.get("COORDINATESYSTEM", "cylindrical")).lower()
+            if coord_str == "cartesian":
+                coordsys = CoordinateSystem.CARTESIAN
+            elif coord_str == "spherical":
+                coordsys = CoordinateSystem.SPHERICAL
+            else:
+                coordsys = CoordinateSystem.CYLINDRICAL
         
         # Get grid boundaries
         xmin_val = self.params.get("XMIN", None)
@@ -520,14 +531,15 @@ class Simulation:
                 # Transport step
                 self.transport(step_dt)
 
-                # Apply density floor (FARGO3D floor.c uses 1e-11)
-                DENSITY_FLOOR = 1e-11
-                for fluid in self.fluids:
-                    if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
-                        # FARGO3D: if (dens[ll]<1.0e-11) dens[ll] = 1.0e-11;
-                        fluid.density.data.clamp_(min=DENSITY_FLOOR)
-                    else:
-                        fluid.density.data = np.maximum(fluid.density.data, DENSITY_FLOOR)
+                # Match FARGO3D main.c: Floor() only runs when compiled with
+                # -DFLOOR, so density should not be clamped unconditionally.
+                if self.params.get("FLOOR", False):
+                    density_floor = self.params.get("DENSITYFLOOR", 1.0e-11)
+                    for fluid in self.fluids:
+                        if HAS_TORCH and isinstance(fluid.density.data, torch.Tensor):
+                            fluid.density.data.clamp_(min=density_floor)
+                        else:
+                            fluid.density.data = np.maximum(fluid.density.data, density_floor)
 
                 # Note: FARGO3D does NOT clamp velocities. Velocity fields are
                 # left unbounded — only density is floored at 1e-11. If NaN

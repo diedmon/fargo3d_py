@@ -65,12 +65,6 @@ P3DISO_BOUNDARY_SPEC = {
         "Zmin": "ANTISYMMETRIC",
         "Zmax": "ANTISYMMETRIC",
     },
-    "Energy": {
-        "Ymin": "OPEN",
-        "Ymax": "OPEN",
-        "Zmin": "REFLECTING",
-        "Zmax": "SYMMETRIC",
-    },
 }
 
 
@@ -132,6 +126,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         
         # Mesh parameters (Spherical coordinates)
         # X = Azimuth (phi), Y = Radius (r), Z = Colatitude (theta)
+        'COORDINATESYSTEM': 'spherical',
         'NX': 100,                              # Azimuthal number of zones
         'NY': 80,                               # Radial number of zones
         'NZ': 20,                               # Number of zones in colatitude

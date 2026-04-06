@@ -1553,10 +1553,10 @@ def _get_full_zmed(grid, device, dtype):
     return torch.tensor(zmed_full, device=device, dtype=dtype).view(1, 1, -1)
 
 
-def _compute_zone_sizes_full(grid):
+def _compute_zone_sizes_full(grid, device=None, dtype=torch.float64):
     """Compute zone sizes for full field including ghost cells."""
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    dtype = torch.float64
+    if device is None:
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     dx_full = torch.as_tensor(grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
     dy_full = torch.as_tensor(grid.dy, device=device, dtype=dtype).view(1, -1, 1)
@@ -1581,10 +1581,10 @@ def _compute_zone_sizes_full(grid):
     return zone_size_x, zone_size_y, zone_size_z
 
 
-def _compute_volumes_and_surfaces_full(grid):
+def _compute_volumes_and_surfaces_full(grid, device=None, dtype=torch.float64):
     """Compute cell volumes and surface areas for full field including ghost cells."""
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    dtype = torch.float64
+    if device is None:
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     vol = torch.as_tensor(grid.volume, device=device, dtype=dtype)
 
