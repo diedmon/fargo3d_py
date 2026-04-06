@@ -231,35 +231,45 @@ class AdvectShift:
             )
 
         if HAS_TORCH and isinstance(vx_med, torch.Tensor):
+            dx_full = torch.as_tensor(self.grid.dx, device=device, dtype=dtype).view(-1, 1, 1)
+            nx = self.nx
+            if len(self.grid.dx) >= getattr(self, 'nghx', 0) + nx:
+                dx_full = dx_full[getattr(self, 'nghx', 0):getattr(self, 'nghx', 0) + nx]
+            else:
+                dx_full = dx_full[:nx]
+
             r = torch.as_tensor(ymed, device=device, dtype=dtype).view(-1, 1)
             if self.grid.coordsys.name == "SPHERICAL":
                 theta = torch.as_tensor(zmed, device=device, dtype=dtype).view(1, -1)
-                zone_size_x = dx * r * torch.sin(theta)
+                zone_size_x_yz = r * torch.sin(theta)
             elif self.grid.coordsys.name == "CYLINDRICAL":
-                zone_size_x = dx * r
+                zone_size_x_yz = r
             else:
-                zone_size_x = torch.full((ny_work, nz_work), dx, device=device, dtype=dtype)
+                zone_size_x_yz = torch.ones((ny_work, nz_work), device=device, dtype=dtype)
 
-            ntilde = vx_med * dt / zone_size_x
-            nshift.copy_(torch.floor(ntilde + 0.5).to(torch.int32))
+            zone_size_x_full = dx_full * zone_size_x_yz.view(1, ny_work, nz_work)
+            ntilde_full = vx_med.view(1, ny_work, nz_work) * dt / zone_size_x_full
+            nround_full = torch.floor(ntilde_full + 0.5)
+            nshift.copy_(nround_full[0].to(torch.int32))
             return nshift
 
-        for j in range(ny_work):
-            if self.grid.coordsys.name in ("SPHERICAL", "CYLINDRICAL"):
-                r = ymed[j]
-            else:
-                r = 1.0
+        nghx = getattr(self, 'nghx', 0)
+        dx_full = np.asarray(self.grid.dx, dtype=np.float64)
+        if len(dx_full) >= nghx + self.nx:
+            dx_full = dx_full[nghx:nghx + self.nx]
+        else:
+            dx_full = dx_full[:self.nx]
 
-            for k in range(nz_work):
-                if self.grid.coordsys.name == "SPHERICAL":
-                    zone_size_x = dx * r * np.sin(zmed[k])
-                elif self.grid.coordsys.name == "CYLINDRICAL":
-                    zone_size_x = dx * r
-                else:
-                    zone_size_x = dx
+        if self.grid.coordsys.name == "SPHERICAL":
+            zone_size_x_yz = np.asarray(ymed, dtype=np.float64).reshape(-1, 1) * np.sin(np.asarray(zmed, dtype=np.float64).reshape(1, -1))
+        elif self.grid.coordsys.name == "CYLINDRICAL":
+            zone_size_x_yz = np.asarray(ymed, dtype=np.float64).reshape(-1, 1)
+        else:
+            zone_size_x_yz = np.ones((ny_work, nz_work), dtype=np.float64)
 
-                ntilde = vx_med[j, k] * dt / zone_size_x
-                nshift[j, k] = int(np.floor(ntilde + 0.5))
+        zone_size_x_full = dx_full.reshape(self.nx, 1, 1) * zone_size_x_yz.reshape(1, ny_work, nz_work)
+        ntilde_full = vx_med.reshape(1, ny_work, nz_work) * dt / zone_size_x_full
+        nshift[...] = np.floor(ntilde_full[0] + 0.5).astype(np.int32)
         
         return nshift
 
