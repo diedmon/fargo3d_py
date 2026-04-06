@@ -70,7 +70,7 @@ class Parameters:
         "ASPECTRATIO": ParamDefinition("ASPECTRATIO", REAL, 0.05, True, "Disk aspect ratio"),
         "FLARINGINDEX": ParamDefinition("FLARINGINDEX", REAL, 0.0, False, "Flaring index"),
         "SIGMA0": ParamDefinition("SIGMA0", REAL, 1.0, True, "Reference surface density"),
-        "SIGMASLOPE": ParamDefinition("SIGMASLOPE", REAL, -1.0, False, "Density slope"),
+        "SIGMASLOPE": ParamDefinition("SIGMASLOPE", REAL, 0.0, False, "Density slope"),
         "VISCOSITY": ParamDefinition("VISCOSITY", REAL, 0.0, False, "Kinematic viscosity"),
         "ALPHAVISCOSITY": ParamDefinition("ALPHAVISCOSITY", REAL, 0.0, False, "Alpha viscosity parameter"),
         "CS": ParamDefinition("CS", REAL, 1.0, False, "Sound speed (isothermal)"),
@@ -118,7 +118,7 @@ class Parameters:
         # Miscellaneous
         "MERGE": ParamDefinition("MERGE", BOOL, True, False, "Merge output files"),
         "VERBOSE": ParamDefinition("VERBOSE", BOOL, False, False, "Verbose output"),
-        "SPACING": ParamDefinition("SPACING", STRING, "N", False, "Grid spacing type"),
+        "SPACING": ParamDefinition("SPACING", STRING, "Lin", False, "Grid spacing type"),
     }
     
     def __init__(self, param_file: Optional[str] = None):

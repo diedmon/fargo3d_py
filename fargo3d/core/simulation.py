@@ -347,7 +347,7 @@ class Simulation:
         zmax = self.params.get("ZMAX", 0.5)
 
         # Get spacing
-        spacing = self.params.get("SPACING", "N")
+        spacing = self.params.get("SPACING", "Lin")
         log_grid = spacing == "L" or self.params.get("LOGGRID", False)
 
         # Create grid - pass min/max values for all coordinates

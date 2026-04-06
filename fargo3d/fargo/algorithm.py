@@ -219,12 +219,6 @@ def fargo_shift(fluid: 'Fluid', grid: 'Grid', omega_frame: float = 1.0, isotherm
     advect_shift(mpz_a, nshift, grid)
     advect_shift(mmz_a, nshift, grid)
     
-    # Apply density floor after shift
-    if HAS_TORCH and isinstance(density_a, torch.Tensor):
-        density_a.clamp_(min=1e-11)
-    else:
-        np.maximum(density_a, 1e-11, out=density_a)
-
     # CRITICAL: Only shift energy for ADIABATIC simulations!
     if energy_a is not None and not isothermal:
         advect_shift(energy_a, nshift, grid)

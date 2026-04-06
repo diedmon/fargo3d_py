@@ -537,7 +537,7 @@ def apply_keplerian_3d_sph_dens_rad(
     grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
     
     # Get physical parameters
-    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    sigma_slope = params.get('SIGMASLOPE', 0.0)
     flaring_index = params.get('FLARINGINDEX', 0.5)
     aspect_ratio = params.get('ASPECTRATIO', 0.05)
     r0 = params.get('R0', 1.0)
@@ -702,7 +702,7 @@ def apply_keplerian_3d_sph_dens_col(
     has_ghost_cells = nz > grid_nz
     
     # Get physical parameters
-    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    sigma_slope = params.get('SIGMASLOPE', 0.0)
     flaring_index = params.get('FLARINGINDEX', 0.5)
     aspect_ratio = params.get('ASPECTRATIO', 0.05)
     r0 = params.get('R0', 1.0)
@@ -878,7 +878,7 @@ def apply_keplerian_3d_sph_vazim_rad(
     has_ghost_cells = ny > grid_ny
     
     # Get physical parameters
-    sigma_slope = params.get('SIGMASLOPE', 1.0)
+    sigma_slope = params.get('SIGMASLOPE', 0.0)
     flaring_index = params.get('FLARINGINDEX', 0.5)
     aspect_ratio = params.get('ASPECTRATIO', 0.05)
     r0 = params.get('R0', 1.0)
