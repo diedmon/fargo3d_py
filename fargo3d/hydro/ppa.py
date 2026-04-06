@@ -85,8 +85,8 @@ class PPAAdvection:
                 self.laplacian = None
         else:
             self.slope = np.zeros((nx, ny, nz), dtype=np.float64)
-            self.ql = torch.zeros((nx, ny, nz), dtype=np.float64)
-            self.qr = torch.zeros((nx, ny, nz), dtype=np.float64)
+            self.ql = np.zeros((nx, ny, nz), dtype=np.float64)
+            self.qr = np.zeros((nx, ny, nz), dtype=np.float64)
             if self.use_steepener:
                 self.laplacian = np.zeros((nx, ny, nz), dtype=np.float64)
             else:
@@ -202,7 +202,9 @@ class PPAAdvection:
         temp = q + 0.5 * (q_p - q) - (1.0/6.0) * (slope_p - self.slope)
 
         self.qr = temp.clone()
-        self.ql = torch.roll(temp, -1, dims=0)
+        # FARGO3D fargo_ppa_b.c assigns qL[llxp] = temp, which is a +1 shift
+        # of the interface value array, not -1.
+        self.ql = torch.roll(temp, 1, dims=0)
 
     def apply_monotonicity(self, q):
         """

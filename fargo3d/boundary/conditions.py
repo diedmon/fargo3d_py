@@ -566,58 +566,42 @@ def apply_keplerian_3d_sph_dens_rad(
         slope_power = sigma_slope + flaring_index + 1.0
         
         if inner:
-            # Inner boundary: extrapolate from first active cell (j=nghy) to ghost cells (j=0..nghy-1)
-            j_act = nghy  # First active cell
-            r_act = ymed_t[j_act]  # Radius of active cell
-            
-            # Get density at active cells [nx, nz]
-            rho_act = density[:, j_act, :].clone()  # [nx, nz]
-            
-            # Create meshgrid for ghost cells
             j_ghost = torch.arange(nghy, device=device, dtype=torch.long)
-            r_gh = ymed_t[j_ghost]  # [nghost]
-            
+            j_act = 2 * nghy - 1 - j_ghost
+            r_gh = ymed_t[j_ghost]
+            r_act = ymed_t[j_act]
+            rho_act = density.index_select(1, j_act)
+
             radial_factor = (r_act / r_gh) ** slope_power
-            r_avg = 0.5 * (r_act + r_gh)  # [nghost]
-            radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)  # [nghost]
-            exp_factor = -cos2_theta.unsqueeze(0) / (aspect_ratio * aspect_ratio) * radial_corr.unsqueeze(-1)  # [nghost, nz]
-            exp_factor = torch.clamp(exp_factor, -700, 700)  # Clamp to avoid overflow
-            vertical_factor = torch.exp(exp_factor)  # [nghost, nz]
-            
-            # Combine all factors: [nx, nz] * [nghost] * [nghost, nz] -> [nx, nghost, nz]
-            rho_gh = rho_act.unsqueeze(1) * radial_factor.unsqueeze(0).unsqueeze(-1) * vertical_factor.unsqueeze(0)  # [nx, nghost, nz]
-            
-            # Apply floor
+            r_avg = 0.5 * (r_act + r_gh)
+            radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
+            exp_factor = -radial_corr.view(-1, 1) * cos2_theta.view(1, -1) / (aspect_ratio * aspect_ratio)
+            exp_factor = torch.clamp(exp_factor, -700, 700)
+            vertical_factor = torch.exp(exp_factor)
+
+            rho_gh = rho_act * radial_factor.view(1, -1, 1) * vertical_factor.view(1, nghy, -1)
             rho_gh = torch.clamp(rho_gh, min=1e-11)
-            
-            # Assign to ghost cells
+
             density[:, :nghy, :] = rho_gh
             
         else:
-            # Outer boundary: extrapolate from last active cell to ghost cells
             j_start = nghy + grid_ny
-            j_act = j_start - 1  # Last active cell
-            r_act = ymed_t[j_act]
-            
-            # Get density at active cells
-            rho_act = density[:, j_act, :].clone()
-            
-            # Create meshgrid for ghost cells
             j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
+            j_act = 2 * j_start - 1 - j_ghost
             r_gh = ymed_t[j_ghost]
+            r_act = ymed_t[j_act]
+            rho_act = density.index_select(1, j_act)
             
             radial_factor = (r_act / r_gh) ** slope_power
             r_avg = 0.5 * (r_act + r_gh)
             radial_corr = (1.0 - r_gh / r_avg) * flaring_index * (r_avg / r0) ** (-2.0 * flaring_index - 1.0)
-            exp_factor = -cos2_theta.unsqueeze(0) / (aspect_ratio * aspect_ratio) * radial_corr.unsqueeze(-1)
+            exp_factor = -radial_corr.view(-1, 1) * cos2_theta.view(1, -1) / (aspect_ratio * aspect_ratio)
             exp_factor = torch.clamp(exp_factor, -700, 700)
             vertical_factor = torch.exp(exp_factor)
             
-            # Combine
-            rho_gh = rho_act.unsqueeze(1) * radial_factor.unsqueeze(0).unsqueeze(-1) * vertical_factor.unsqueeze(0)
+            rho_gh = rho_act * radial_factor.view(1, -1, 1) * vertical_factor.view(1, j_ghost.numel(), -1)
             rho_gh = torch.clamp(rho_gh, min=1e-11)
             
-            # Assign to ghost cells
             density[:, j_start:ny, :] = rho_gh
     else:
         # CPU implementation matching std/boundaries.txt exactly.
@@ -625,10 +609,9 @@ def apply_keplerian_3d_sph_dens_rad(
         slope_power = sigma_slope + flaring_index + 1.0
         
         if inner:
-            jact = nghy
-            r_act = ymed_full[jact]
-            
             for j in range(nghy):
+                jact = 2 * nghy - 1 - j
+                r_act = ymed_full[jact]
                 r_gh = ymed_full[j]
                 if r_gh <= 0 or r_act <= 0:
                     continue
@@ -648,10 +631,9 @@ def apply_keplerian_3d_sph_dens_rad(
                         
                         density[i, j, k] = rho_gh
         else:
-            jact = nghy + grid_ny - 1
-            r_act = ymed_full[jact] if jact < len(ymed_full) else ymed_full[-1]
-            
             for j in range(nghy + grid_ny, ny):
+                jact = 2 * (nghy + grid_ny) - 1 - j
+                r_act = ymed_full[jact] if jact < len(ymed_full) else ymed_full[-1]
                 r_gh = ymed_full[j] if j < len(ymed_full) else ymed_full[-1]
                 if r_gh <= 0 or r_act <= 0:
                     continue
@@ -722,23 +704,23 @@ def apply_keplerian_3d_sph_dens_col(
         if has_ghost_cells:
             if lower:
                 k_ghost = torch.arange(nghz, device=device, dtype=torch.long)
-                kact = nghz
+                kact = 2 * nghz - 1 - k_ghost
             else:
                 k_start = nghz + grid_nz
                 k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
-                kact = nghz + grid_nz - 1
+                kact = 2 * k_start - 1 - k_ghost
         else:
             if lower:
                 k_ghost = torch.arange(nghost, device=device, dtype=torch.long)
-                kact = nghost
+                kact = 2 * nghost - 1 - k_ghost
             else:
                 k_start = nz - nghost
                 k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
-                kact = nz - nghost - 1
+                kact = 2 * k_start - 1 - k_ghost
         
         # Get theta values for ghost and active cells
-        theta_gh = zmed_t[k_ghost]  # [nghost]
-        theta_act = zmed_t[kact]    # scalar
+        theta_gh = zmed_t[k_ghost]
+        theta_act = zmed_t[kact]
         
         # Match std/boundaries.txt exactly:
         # FLARINGINDEX - 2 - SIGMASLOPE + 1/(ASPECTRATIO^2) * (r/R0)^(-2*FLARINGINDEX)
@@ -749,33 +731,26 @@ def apply_keplerian_3d_sph_dens_col(
             + (1.0 / (aspect_ratio * aspect_ratio)) * (ymed_t / r0) ** (-2.0 * flaring_index)
         )
         
-        # Compute sin ratio: sin(theta_gh) / sin(theta_act)
-        # [nghost]
         sin_theta_gh = torch.sin(theta_gh)
         sin_theta_act = torch.sin(theta_act)
         sin_ratio = sin_theta_gh / sin_theta_act
         
-        # Get density at active cell: ds = density[:, :, kact]
-        ds = density[:, :, kact:kact+1]  # [nx, ny, 1]
+        ds = density.index_select(2, kact)
         
-        # Compute density in ghost cells: ds * (sin_ratio ^ exponent)
-        # Broadcast [1, nghost] against [ny, 1] to obtain [ny, nghost].
-        sin_ratio_pow = sin_ratio.unsqueeze(0) ** exponent.unsqueeze(1)  # [ny, nghost]
-
-        # Multiply: [nx, ny, 1] * [1, ny, nghost] -> [nx, ny, nghost]
-        rho_gh = ds * sin_ratio_pow.unsqueeze(0)  # [nx, ny, nghost]
+        sin_ratio_pow = sin_ratio.view(1, 1, -1) ** exponent.view(1, ny, 1)
+        rho_gh = ds * sin_ratio_pow
         
         # Assign to ghost cells
         if has_ghost_cells:
             if lower:
-                density[:, :, :nghz] = rho_gh
+                density[:, :, k_ghost] = rho_gh
             else:
-                density[:, :, k_start:nz] = rho_gh
+                density[:, :, k_ghost] = rho_gh
         else:
             if lower:
-                density[:, :, :nghost] = rho_gh
+                density[:, :, k_ghost] = rho_gh
             else:
-                density[:, :, k_start:nz] = rho_gh
+                density[:, :, k_ghost] = rho_gh
     else:
         # CPU implementation
         import math
@@ -790,10 +765,8 @@ def apply_keplerian_3d_sph_dens_col(
         
         if has_ghost_cells:
             if lower:
-                # Lower boundary: first active cell at nghz
-                kact = nghz
-                
                 for k in range(nghz):
+                    kact = 2 * nghz - 1 - k
                     theta_act = zmed[kact]
                     theta_gh = zmed[k]
                     
@@ -806,11 +779,10 @@ def apply_keplerian_3d_sph_dens_col(
                             ds = density[i, j, kact]
                             density[i, j, k] = ds * (sin_ratio ** exp)
             else:
-                # Upper boundary: last active cell
-                kact = nghz + grid_nz - 1
                 k_start = nghz + grid_nz
                 
                 for k in range(k_start, nz):
+                    kact = 2 * k_start - 1 - k
                     theta_act = zmed[kact]
                     theta_gh = zmed[k]
                     
@@ -824,9 +796,8 @@ def apply_keplerian_3d_sph_dens_col(
                             density[i, j, k] = ds * (sin_ratio ** exp)
         else:
             if lower:
-                kact = nghost
-                
                 for k in range(nghost):
+                    kact = 2 * nghost - 1 - k
                     theta_act = zmed[kact]
                     theta_gh = zmed[k]
                     
@@ -839,10 +810,10 @@ def apply_keplerian_3d_sph_dens_col(
                             ds = density[i, j, kact]
                             density[i, j, k] = ds * (sin_ratio ** exp)
             else:
-                kact = nz - nghost - 1
                 k_start = nz - nghost
                 
                 for k in range(k_start, nz):
+                    kact = 2 * k_start - 1 - k
                     theta_act = zmed[kact]
                     theta_gh = zmed[k]
                     
@@ -910,24 +881,24 @@ def apply_keplerian_3d_sph_vazim_rad(
         if has_ghost_cells:
             if inner:
                 j_ghost = torch.arange(nghy, device=device, dtype=torch.long)
-                jact = nghy
+                jact = 2 * nghy - 1 - j_ghost
             else:
                 j_start = nghy + grid_ny
                 j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
-                jact = nghy + grid_ny - 1
+                jact = 2 * j_start - 1 - j_ghost
         else:
             if inner:
                 j_ghost = torch.arange(nghost, device=device, dtype=torch.long)
-                jact = nghost
+                jact = 2 * nghost - 1 - j_ghost
             else:
                 j_start = ny - nghost
                 j_ghost = torch.arange(j_start, ny, device=device, dtype=torch.long)
-                jact = ny - nghost - 1
+                jact = 2 * j_start - 1 - j_ghost
         
         # Get r values for ghost and active cells
-        r_gh = ymed_t[j_ghost]    # [nghost]
-        r_act = ymed_t[jact]      # scalar
-        r_avg = 0.5 * (r_act + r_gh)  # [nghost]
+        r_gh = ymed_t[j_ghost]
+        r_act = ymed_t[jact]
+        r_avg = 0.5 * (r_act + r_gh)
         
         # Keplerian factor: sqrt(r_act / r_gh)
         keplerian_factor = torch.sqrt(r_act / r_gh)  # [nghost]
@@ -943,26 +914,21 @@ def apply_keplerian_3d_sph_vazim_rad(
             * (r_avg / r0) ** (2.0 * flaring_index - 1.0)
         )  # [nghost]
         
-        # Get velocity at active cell: vv = vx[:, jact, :]
-        vv = vx[:, jact:jact+1, :]  # [nx, 1, nz]
+        # Get velocity at the mirrored active row for each ghost row.
+        vv = vx.index_select(1, jact)
         
-        # Compute total velocity at active cell: v_total = vv + omega_frame * r_act * sin(theta_act)
-        theta_act = zmed_t  # [nz]
-        sin_theta_act = torch.sin(theta_act)  # [nz]
-        v_total = vv + omega_frame * r_act * sin_theta_act.unsqueeze(0).unsqueeze(0)  # [nx, 1, nz]
+        theta_act = zmed_t
+        sin_theta_act = torch.sin(theta_act)
+        v_total = vv + omega_frame * r_act.view(1, -1, 1) * sin_theta_act.view(1, 1, -1)
         
-        # Extrapolate to ghost cell
-        # v_gh = v_total * keplerian_factor * pressure_correction - omega_frame * r_gh * sin(theta_gh)
-        # Broadcast: [nx, 1, nz] * [nghost, 1] * [nghost, 1] -> [nx, nghost, nz]
-        keplerian_factor_b = keplerian_factor.unsqueeze(0).unsqueeze(-1)  # [1, nghost, 1]
-        pressure_correction_b = pressure_correction.unsqueeze(0).unsqueeze(-1)  # [1, nghost, 1]
+        keplerian_factor_b = keplerian_factor.view(1, -1, 1)
+        pressure_correction_b = pressure_correction.view(1, -1, 1)
         
-        v_gh = v_total * keplerian_factor_b * pressure_correction_b  # [nx, nghost, nz]
+        v_gh = v_total * keplerian_factor_b * pressure_correction_b
         
-        # Subtract frame term: omega_frame * r_gh * sin(theta_gh)
-        theta_gh = theta_act  # Use same theta for ghost cells (same z coordinate)
-        sin_theta_gh = torch.sin(theta_gh)  # [nz]
-        frame_term = omega_frame * r_gh.unsqueeze(0).unsqueeze(-1) * sin_theta_gh.unsqueeze(0).unsqueeze(1)  # [1, nghost, nz]
+        theta_gh = theta_act
+        sin_theta_gh = torch.sin(theta_gh)
+        frame_term = omega_frame * r_gh.view(1, -1, 1) * sin_theta_gh.view(1, 1, -1)
         v_gh = v_gh - frame_term
         
         # Assign to ghost cells
@@ -982,10 +948,9 @@ def apply_keplerian_3d_sph_vazim_rad(
         
         if has_ghost_cells:
             if inner:
-                jact = nghy
-                r_act = ymed[jact]
-                
                 for j in range(nghy):
+                    jact = 2 * nghy - 1 - j
+                    r_act = ymed[jact]
                     r_gh = ymed[j]
                     r_avg = 0.5 * (r_act + r_gh)
                     
@@ -1008,11 +973,11 @@ def apply_keplerian_3d_sph_vazim_rad(
                             
                             vx[i, j, k] = v_gh
             else:
-                jact = nghy + grid_ny - 1
-                r_act = ymed[jact]
                 j_start = nghy + grid_ny
                 
                 for j in range(j_start, ny):
+                    jact = 2 * j_start - 1 - j
+                    r_act = ymed[jact]
                     r_gh = ymed[j]
                     r_avg = 0.5 * (r_act + r_gh)
                     
@@ -1036,10 +1001,9 @@ def apply_keplerian_3d_sph_vazim_rad(
                             vx[i, j, k] = v_gh
         else:
             if inner:
-                jact = nghost
-                r_act = ymed[jact]
-                
                 for j in range(nghost):
+                    jact = 2 * nghost - 1 - j
+                    r_act = ymed[jact]
                     r_gh = ymed[j]
                     r_avg = 0.5 * (r_act + r_gh)
                     
@@ -1062,11 +1026,11 @@ def apply_keplerian_3d_sph_vazim_rad(
                             
                             vx[i, j, k] = v_gh
             else:
-                jact = ny - nghost - 1
-                r_act = ymed[jact]
                 j_start = ny - nghost
                 
                 for j in range(j_start, ny):
+                    jact = 2 * j_start - 1 - j
+                    r_act = ymed[jact]
                     r_gh = ymed[j]
                     r_avg = 0.5 * (r_act + r_gh)
                     
@@ -1125,63 +1089,67 @@ def apply_keplerian_3d_sph_vazim_col(
         if has_ghost_cells:
             if lower:
                 k_ghost = torch.arange(nghz, device=device, dtype=torch.long)
-                kact = nghz
+                kact = 2 * nghz - 1 - k_ghost
             else:
                 k_start = nghz + grid_nz
                 k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
-                kact = k_start - 1
+                kact = 2 * k_start - 1 - k_ghost
         else:
             if lower:
                 k_ghost = torch.arange(nghost, device=device, dtype=torch.long)
-                kact = nghost
+                kact = 2 * nghost - 1 - k_ghost
             else:
                 k_start = nz - nghost
                 k_ghost = torch.arange(k_start, nz, device=device, dtype=torch.long)
-                kact = k_start - 1
+                kact = 2 * k_start - 1 - k_ghost
 
         theta_gh = zmed_t[k_ghost]
         theta_act = zmed_t[kact]
         correction = 1.0 + flaring_index * torch.cos(0.5 * (theta_gh + theta_act)) * (theta_act - theta_gh)
 
-        vv = vx[:, :, kact:kact+1]
+        vv = vx.index_select(2, kact)
         r = ymed_t.view(1, ny, 1)
-        v_total = vv + omega_frame * r * torch.sin(theta_act)
+        v_total = vv + omega_frame * r * torch.sin(theta_act).view(1, 1, -1)
         v_gh = v_total * correction.view(1, 1, -1) - omega_frame * r * torch.sin(theta_gh).view(1, 1, -1)
 
         if has_ghost_cells:
             if lower:
-                vx[:, :, :nghz] = v_gh
+                vx[:, :, k_ghost] = v_gh
             else:
-                vx[:, :, k_start:nz] = v_gh
+                vx[:, :, k_ghost] = v_gh
         else:
             if lower:
-                vx[:, :, :nghost] = v_gh
+                vx[:, :, k_ghost] = v_gh
             else:
-                vx[:, :, k_start:nz] = v_gh
+                vx[:, :, k_ghost] = v_gh
     else:
         import math
 
         if has_ghost_cells:
             if lower:
-                kact = nghz
                 k_range = range(nghz)
             else:
                 k_start = nghz + grid_nz
-                kact = k_start - 1
                 k_range = range(k_start, nz)
         else:
             if lower:
-                kact = nghost
                 k_range = range(nghost)
             else:
                 k_start = nz - nghost
-                kact = k_start - 1
                 k_range = range(k_start, nz)
 
-        theta_act = zmed[kact]
-        sin_theta_act = math.sin(theta_act)
-
         for k in k_range:
+            if has_ghost_cells and lower:
+                kact = 2 * nghz - 1 - k
+            elif has_ghost_cells:
+                kact = 2 * k_start - 1 - k
+            elif lower:
+                kact = 2 * nghost - 1 - k
+            else:
+                kact = 2 * k_start - 1 - k
+
+            theta_act = zmed[kact]
+            sin_theta_act = math.sin(theta_act)
             theta_gh = zmed[k]
             correction = 1.0 + flaring_index * math.cos(0.5 * (theta_gh + theta_act)) * (theta_act - theta_gh)
             sin_theta_gh = math.sin(theta_gh)

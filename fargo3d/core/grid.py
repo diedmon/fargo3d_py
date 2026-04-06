@@ -212,8 +212,22 @@ class Grid:
         self.ymed = 0.5 * (self.ymin[:-1] + self.ymin[1:])
         self.zmed = 0.5 * (self.zmin[:-1] + self.zmin[1:])
         
-        # Inverse of cell size differences (for derivatives)
-        self.inv_diff_xmed = 1.0 / (self.xmin[1:] - self.xmin[:-1])
+        # Match FARGO3D LowTasks.c:
+        # InvDiffXmed(i) = 1 / (Xmed(i) - Xmed(i-1)),
+        # with a periodic wrap for i=0 when there are no X ghost cells.
+        self.inv_diff_xmed = np.empty_like(self.xmed)
+        if len(self.xmed) > 1:
+            self.inv_diff_xmed[1:] = 1.0 / (self.xmed[1:] - self.xmed[:-1])
+            if self.nghx == 0:
+                x_extent = self.xmin[self.nx] - self.xmin[0]
+                self.inv_diff_xmed[0] = 1.0 / (
+                    self.xmed[0] - (self.xmed[self.nx - 1] - x_extent)
+                )
+            else:
+                # With X ghosts enabled, the FARGO3D kernels start from i=1.
+                self.inv_diff_xmed[0] = self.inv_diff_xmed[1]
+        else:
+            self.inv_diff_xmed[0] = 0.0
         self.inv_diff_ymed = 1.0 / (self.ymin[1:] - self.ymin[:-1])
         self.inv_diff_zmed = 1.0 / (self.zmin[1:] - self.zmin[:-1])
     

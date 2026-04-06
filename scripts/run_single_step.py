@@ -123,7 +123,7 @@ def run_single_step_comparison():
     
     substep1_x(
         fluid.density.data, fluid.vx.data, fluid.vy.data, fluid.vz.data,
-        fluid.vx_temp.data, grid, dt, omega_frame, pressure
+        fluid.vx_temp.data, grid, dt, omega_frame, pressure, potential
     )
     substep1_y(
         fluid.density.data, fluid.vx.data, fluid.vy.data, fluid.vz.data,

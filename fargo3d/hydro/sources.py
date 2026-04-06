@@ -202,6 +202,7 @@ class Sources:
             dt,
             self.omega_frame,
             pressure,
+            potential,
         )
 
         # Y direction - FARGO3D: pressure + geometric + gravity
@@ -262,13 +263,15 @@ def substep1_x(
     dt: float,
     omega_frame: float = 0.0,
     pressure=None,
+    potential=None,
 ):
     """
     Compute X momentum source terms.
 
     Translated from substep1_x.c.
 
-    FARGO3D applies ONLY the pressure gradient in SubStep1_x.
+    FARGO3D applies the pressure gradient and, when POTENTIAL is enabled,
+    the X-gradient of the gravitational potential in SubStep1_x.
     NO centrifugal/geometric terms are added here!
     The centrifugal terms for cylindrical/spherical coordinates are in SubStep1_y.
     
@@ -284,6 +287,7 @@ def substep1_x(
         dt: Time step
         omega_frame: Frame rotation rate (unused in FARGO3D's substep1_x)
         pressure: Pressure field (optional)
+        potential: Gravitational potential field (optional)
     """
     original_vx_temp = vx_temp
     output_is_torch = HAS_TORCH and isinstance(vx_temp, torch.Tensor)
@@ -300,6 +304,8 @@ def substep1_x(
             density = torch.tensor(density, device=vx.device, dtype=vx.dtype)
         if pressure is not None and not torch.is_tensor(pressure):
             pressure = torch.tensor(pressure, device=vx.device, dtype=vx.dtype)
+        if potential is not None and not torch.is_tensor(potential):
+            potential = torch.tensor(potential, device=vx.device, dtype=vx.dtype)
 
         device = vx.device
         dtype = vx.dtype
@@ -321,11 +327,26 @@ def substep1_x(
             vx_active = vx[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
             vx_temp_active = vx_temp[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
             pressure_active = pressure[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz] if pressure is not None else None
+            if potential is not None:
+                if potential.shape == density.shape:
+                    potential_active = potential[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+                elif (
+                    potential.ndim == 3
+                    and potential.shape[1] >= nghy + grid.ny
+                    and (potential.shape[2] >= nghz + grid.nz or potential.shape[2] == 1)
+                ):
+                    z_slice = slice(nghz, nghz+grid.nz) if potential.shape[2] >= nghz + grid.nz else slice(None)
+                    potential_active = potential[:, nghy:nghy+grid.ny, z_slice]
+                else:
+                    potential_active = potential
+            else:
+                potential_active = None
         else:
             density_active = density
             vx_active = vx
             vx_temp_active = vx_temp
             pressure_active = pressure
+            potential_active = potential
         
         # Convert density to tensor if needed
         if not torch.is_tensor(density_active):
@@ -339,53 +360,124 @@ def substep1_x(
         zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
         dx_active = grid.dx[nghx:nghx + grid.nx] if len(grid.dx) > grid.nx else grid.dx
 
-        # Compute zone size in X (depends on coordinate system)
-        # FARGO3D uses Inv_zone_size_xmed which accounts for geometry
+        sxi_active = grid.sxi[nghx:nghx + grid.nx] if len(grid.sxi) > grid.nx else grid.sxi
+        sxi_tensor = torch.as_tensor(sxi_active, device=device, dtype=dtype).view(-1, 1, 1)
+        sxi_left = torch.roll(sxi_tensor, 1, dims=0)
+        dxmed = 0.5 * (sxi_tensor + sxi_left)
+
+        inv_diff_x = grid.inv_diff_xmed[nghx:nghx + grid.nx] if len(grid.inv_diff_xmed) > grid.nx else grid.inv_diff_xmed
+        inv_diff_x_t = torch.as_tensor(inv_diff_x, device=device, dtype=dtype).view(-1, 1, 1)
+
+        # Compute Inv_zone_size_xmed(i,j,k) exactly like define.h
         if grid.coordsys.name == "SPHERICAL":
-            # zone_size_x = dx * r * sin(theta)
             ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
             zmed_tensor = torch.tensor(zmed_active, device=device, dtype=dtype).view(1, 1, -1)
-            dx_3d = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
-            dx_3d = dx_3d * ymed_tensor * torch.sin(zmed_tensor)
-
+            sin_zmed = torch.sin(zmed_tensor)
+            sin_zmed = torch.where(torch.abs(sin_zmed) > 1e-30, sin_zmed, torch.full_like(sin_zmed, 1e-30))
+            inv_zone_size_xmed = inv_diff_x_t / (ymed_tensor * sin_zmed)
         elif grid.coordsys.name == "CYLINDRICAL":
-            # zone_size_x = dx * r
             ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
-            dx_3d = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
-            dx_3d = dx_3d * ymed_tensor
-
+            inv_zone_size_xmed = inv_diff_x_t / ymed_tensor
         else:
-            # Cartesian: zone_size_x = dx
-            dx_3d = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
+            inv_zone_size_xmed = inv_diff_x_t
 
         # FARGO3D substep1_x.c line 116:
         # vx_temp[ll] -= dtOVERrhom*(p[ll]-p[llxm])*Inv_zone_size_xmed(i,j,k);
-        # This is: dvx/dt = -(1/rho_avg) * (P[i] - P[i-1]) / dx
-        # ONLY pressure gradient - NO centrifugal terms!
+        # Pressure gradient plus potential gradient, with NO geometric terms.
         if pressure_active is not None:
             if not torch.is_tensor(pressure_active):
                 pressure_active = torch.tensor(pressure_active, device=device, dtype=dtype)
             
-            # Pressure at left interface (i-1)
             p_left = torch.roll(pressure_active, 1, dims=0)
-            dp_dx = (pressure_active - p_left) / dx_3d
-            
-            # Density average: FARGO3D uses area-weighted average
-            # dtOVERrhom = 2.*dt/( rho[ll]*Sxi(i) + rho[llxm]*Sxi(ixm) )*dxmed
-            # For uniform dx, this simplifies to: dt / (0.5*(rho[i] + rho[i-1]))
             rho_left = torch.roll(density_active, 1, dims=0)
-            rho_avg = 0.5 * (density_active + rho_left) + 1e-30
+            dt_over_rhom = 2.0 * dt * dxmed / (
+                density_active * sxi_tensor + rho_left * sxi_left + 1e-30
+            )
             
-            # Apply pressure gradient: vx_temp -= dt * dp/dx / rho_avg
             if has_ghost:
-                vx_temp_active -= dt * dp_dx / rho_avg
+                vx_temp_active -= dt_over_rhom * (pressure_active - p_left) * inv_zone_size_xmed
             else:
-                vx_temp -= dt * dp_dx / rho_avg
+                vx_temp -= dt_over_rhom * (pressure_active - p_left) * inv_zone_size_xmed
+
+        if potential_active is not None:
+            if not torch.is_tensor(potential_active):
+                potential_active = torch.tensor(potential_active, device=device, dtype=dtype)
+            if potential_active.shape != density_active.shape:
+                potential_active = potential_active.expand_as(density_active)
+
+            pot_left = torch.roll(potential_active, 1, dims=0)
+
+            if has_ghost:
+                vx_temp_active -= dt * (potential_active - pot_left) * inv_zone_size_xmed
+            else:
+                vx_temp -= dt * (potential_active - pot_left) * inv_zone_size_xmed
         if not output_is_torch:
             np.copyto(original_vx_temp, vx_temp.detach().cpu().numpy())
     else:
-        # CPU fallback - just copy vx to vx_temp (pressure gradient optional)
         vx_temp[:] = vx
+
+        nghx = grid.nghx if hasattr(grid, 'nghx') else 0
+        nghy = grid.nghy if hasattr(grid, 'nghy') else 0
+        nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+        has_ghost = (vx.shape[1] > grid.ny) or (vx.shape[2] > grid.nz)
+
+        if has_ghost:
+            density_active = density[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+            vx_temp_active = vx_temp[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+            pressure_active = pressure[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz] if pressure is not None and getattr(pressure, "shape", None) == density.shape else pressure
+            if potential is not None and getattr(potential, "shape", None) == density.shape:
+                potential_active = potential[nghx:nghx+grid.nx, nghy:nghy+grid.ny, nghz:nghz+grid.nz]
+            elif (
+                potential is not None
+                and getattr(potential, "ndim", 0) == 3
+                and potential.shape[1] >= nghy + grid.ny
+                and (potential.shape[2] >= nghz + grid.nz or potential.shape[2] == 1)
+            ):
+                z_slice = slice(nghz, nghz+grid.nz) if potential.shape[2] >= nghz + grid.nz else slice(None)
+                potential_active = potential[:, nghy:nghy+grid.ny, z_slice]
+            else:
+                potential_active = potential
+        else:
+            density_active = density
+            vx_temp_active = vx_temp
+            pressure_active = pressure
+            potential_active = potential
+
+        ymed_active = grid.ymed[nghy:nghy + grid.ny] if len(grid.ymed) > grid.ny else grid.ymed
+        zmed_active = grid.zmed[nghz:nghz + grid.nz] if len(grid.zmed) > grid.nz else grid.zmed
+        sxi_active = grid.sxi[nghx:nghx + grid.nx] if len(grid.sxi) > grid.nx else grid.sxi
+        sxi_arr = np.asarray(sxi_active, dtype=np.float64).reshape(-1, 1, 1)
+        sxi_left = np.roll(sxi_arr, 1, axis=0)
+        dxmed = 0.5 * (sxi_arr + sxi_left)
+
+        inv_diff_x = grid.inv_diff_xmed[nghx:nghx + grid.nx] if len(grid.inv_diff_xmed) > grid.nx else grid.inv_diff_xmed
+        inv_diff_x_arr = np.asarray(inv_diff_x, dtype=np.float64).reshape(-1, 1, 1)
+
+        if grid.coordsys.name == "SPHERICAL":
+            ymed_arr = np.asarray(ymed_active, dtype=np.float64).reshape(1, -1, 1)
+            zmed_arr = np.asarray(zmed_active, dtype=np.float64).reshape(1, 1, -1)
+            sin_zmed = np.sin(zmed_arr)
+            sin_zmed = np.where(np.abs(sin_zmed) > 1e-30, sin_zmed, 1e-30)
+            inv_zone_size_xmed = inv_diff_x_arr / (ymed_arr * sin_zmed)
+        elif grid.coordsys.name == "CYLINDRICAL":
+            ymed_arr = np.asarray(ymed_active, dtype=np.float64).reshape(1, -1, 1)
+            inv_zone_size_xmed = inv_diff_x_arr / ymed_arr
+        else:
+            inv_zone_size_xmed = inv_diff_x_arr
+
+        if pressure_active is not None:
+            p_left = np.roll(pressure_active, 1, axis=0)
+            rho_left = np.roll(density_active, 1, axis=0)
+            dt_over_rhom = 2.0 * dt * dxmed / (
+                density_active * sxi_arr + rho_left * sxi_left + 1e-30
+            )
+            vx_temp_active -= dt_over_rhom * (pressure_active - p_left) * inv_zone_size_xmed
+
+        if potential_active is not None:
+            if potential_active.shape != density_active.shape:
+                potential_active = np.broadcast_to(potential_active, density_active.shape)
+            pot_left = np.roll(potential_active, 1, axis=0)
+            vx_temp_active -= dt * (potential_active - pot_left) * inv_zone_size_xmed
 
 
 def substep1_y(
@@ -472,6 +564,7 @@ def substep1_y(
     if grid.coordsys.name == "CYLINDRICAL":
         # FARGO3D substep1_y.c lines 186-210 (CYLINDRICAL)
         ymed_tensor = torch.tensor(ymed_active, device=device, dtype=dtype).view(1, -1, 1)
+        ymin_tensor = torch.tensor(ymin_active[:-1], device=device, dtype=dtype).view(1, -1, 1)
         dy_3d = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
 
         # FARGO3D: vphi = .25*(vx_half[ll] + vx_half[llxp] + vx_half[llym] + vx_half[llxp-pitch])
@@ -488,10 +581,10 @@ def substep1_y(
         vx_xpym[:, 0, :] = vx_xp[:, 0, :]      # At j=0, use (i+1, 0)
         
         vphi = 0.25 * (vx_a + vx_xp + vx_ym + vx_xpym)
-        vphi = vphi + ymed_tensor * omega_frame  # Add frame rotation
+        vphi = vphi + ymin_tensor * omega_frame  # FARGO3D uses ymin(j) here
         
         # FARGO3D: vy_temp[ll] += vphi*vphi/ymin(j)*dt
-        vy_temp_a += dt * vphi * vphi / ymed_tensor
+        vy_temp_a += dt * vphi * vphi / ymin_tensor
 
         # Pressure gradient (FARGO3D line 150)
         if pressure_a is not None:

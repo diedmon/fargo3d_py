@@ -545,8 +545,9 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
             f"grid.dx size {len(grid.dx)} is incompatible with nx={nx} and nghx={nghx}"
         )
 
-    # Build zone_size_x on the same mesh as compute_residual.c:
-    # nshift uses the i=0 plane while the fractional residual uses the full X mesh.
+    # Build zone_size_x on the same mesh as compute_residual.c.
+    # FARGO3D computes ntilde and nround PER CELL using zone_size_x(i,j,k),
+    # then stores Nshift from the i==0 plane only.
     if grid.coordsys.name == "SPHERICAL":
         r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
         theta = torch.tensor(zmed_work, device=device, dtype=dtype).view(1, -1)
@@ -557,14 +558,13 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
     else:
         zone_size_x_yz = torch.ones((ny_work, nz_work), device=device, dtype=dtype)
 
-    zone_size_x_first = dx_work[0] * zone_size_x_yz
-    ntilde = vx_med_work * dt / zone_size_x_first
-
-    nround = torch.floor(ntilde + 0.5)
-    nshift = nround.to(torch.int32)
-
     zone_size_x_full = dx_work * zone_size_x_yz.view(1, ny_work, nz_work)
-    vx_frac = (ntilde.view(1, ny_work, nz_work) - nround.view(1, ny_work, nz_work)) * zone_size_x_full / dt
+    ntilde_full = vx_med_work.view(1, ny_work, nz_work) * dt / zone_size_x_full
+    nround_full = torch.floor(ntilde_full + 0.5)
+
+    # FARGO3D stores the shift from the i==0 plane only.
+    nshift = nround_full[0].to(torch.int32)
+    vx_frac = (ntilde_full - nround_full) * zone_size_x_full / dt
 
     return nshift, vx_frac
 
@@ -602,8 +602,9 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
             f"grid.dx size {len(grid.dx)} is incompatible with nx={nx} and nghx={nghx}"
         )
 
-    # Build zone_size_x on the same mesh as compute_residual.c:
-    # nshift uses the i=0 plane while the fractional residual uses the full X mesh.
+    # Build zone_size_x on the same mesh as compute_residual.c.
+    # FARGO3D computes ntilde and nround PER CELL using zone_size_x(i,j,k),
+    # then stores Nshift from the i==0 plane only.
     if grid.coordsys.name == "SPHERICAL":
         r = np.asarray(ymed_work).reshape(-1, 1)
         theta = np.asarray(zmed_work).reshape(1, -1)
@@ -614,14 +615,13 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
     else:
         zone_size_x_yz = np.ones((ny_work, nz_work), dtype=dtype)
 
-    zone_size_x_first = dx_work[0] * zone_size_x_yz
-    ntilde = vx_med_work * dt / zone_size_x_first
-
-    nround = np.floor(ntilde + 0.5)
-    nshift = nround.astype(np.int32)
-
     zone_size_x_full = dx_work * zone_size_x_yz.reshape(1, ny_work, nz_work)
-    vx_frac = ((ntilde - nround).reshape(1, ny_work, nz_work) * zone_size_x_full / dt).copy()
+    ntilde_full = vx_med_work.reshape(1, ny_work, nz_work) * dt / zone_size_x_full
+    nround_full = np.floor(ntilde_full + 0.5)
+
+    # FARGO3D stores the shift from the i==0 plane only.
+    nshift = nround_full[0].astype(np.int32)
+    vx_frac = ((ntilde_full - nround_full) * zone_size_x_full / dt).copy()
 
     return nshift, vx_frac
 

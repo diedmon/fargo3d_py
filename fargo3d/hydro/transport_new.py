@@ -59,7 +59,170 @@ def _get_transport_scratch(fluid: 'Fluid', name: str, template):
     return scratch
 
 
-def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
+def _as_torch_transport_field(field):
+    """Return a tensor view for transport, sharing NumPy storage when possible."""
+    if not HAS_TORCH:
+        raise RuntimeError("PyTorch is required for exact transport operations.")
+    if torch.is_tensor(field):
+        return field
+    return torch.from_numpy(field)
+
+
+def _transport_z_momentum_exact(fluid: 'Fluid', grid: 'Grid', dt: float, rho, vz, isothermal: bool = True):
+    """Exact FARGO3D Z transport on torch tensors (CPU or GPU)."""
+    from .transport import (
+        _vanleer_z_a,
+        _vanleer_z_b,
+        _update_density_z_fargo3d_exact,
+        _update_z_exact,
+    )
+    from .transport_optimized import _get_cached_geometry
+
+    geom = _get_cached_geometry(grid, rho.device, rho.dtype)
+    zone_size_z = geom['zone_size_z']
+    surf_z = geom['surf_z']
+    cell_volume = geom['cell_volume']
+
+    rho_old = rho.clone()
+
+    slope = _vanleer_z_a(
+        rho_old,
+        zone_size_z,
+        scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
+    )
+    dens_star = _vanleer_z_b(
+        rho_old,
+        slope,
+        vz,
+        zone_size_z,
+        dt,
+        scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
+    )
+
+    fields = [
+        _as_torch_transport_field(fluid.mpx.data),
+        _as_torch_transport_field(fluid.mmx.data),
+        _as_torch_transport_field(fluid.mpy.data),
+        _as_torch_transport_field(fluid.mmy.data),
+        _as_torch_transport_field(fluid.mpz.data),
+        _as_torch_transport_field(fluid.mmz.data),
+    ]
+    if fluid.energy is not None and not isothermal:
+        fields.append(_as_torch_transport_field(fluid.energy.data))
+
+    for field in fields:
+        div_rho = field / (rho_old + 1e-30)
+        slope = _vanleer_z_a(
+            div_rho,
+            zone_size_z,
+            scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
+        )
+        qs = _vanleer_z_b(
+            div_rho,
+            slope,
+            vz,
+            zone_size_z,
+            dt,
+            scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
+        )
+        _update_z_exact(field, qs, dens_star, vz, surf_z, cell_volume, dt)
+
+    _update_density_z_fargo3d_exact(rho, dens_star, vz, surf_z, cell_volume, dt)
+    rho.clamp_(min=1e-11)
+
+
+def _transport_y_momentum_exact(fluid: 'Fluid', grid: 'Grid', dt: float, rho, vy, isothermal: bool = True):
+    """Exact FARGO3D Y transport on torch tensors (CPU or GPU)."""
+    from .transport import (
+        _vanleer_y_a,
+        _vanleer_y_b,
+        _update_density_y_fargo3d_exact,
+        _update_y_exact,
+    )
+    from .transport_optimized import _get_cached_geometry
+
+    geom = _get_cached_geometry(grid, rho.device, rho.dtype)
+    zone_size_y = geom['zone_size_y']
+    surf_y = geom['surf_y']
+    cell_volume = geom['cell_volume']
+
+    rho_old = rho.clone()
+
+    slope = _vanleer_y_a(
+        rho_old,
+        zone_size_y,
+        scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
+    )
+    dens_star = _vanleer_y_b(
+        rho_old,
+        slope,
+        vy,
+        zone_size_y,
+        dt,
+        scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
+    )
+
+    fields = [
+        _as_torch_transport_field(fluid.mpx.data),
+        _as_torch_transport_field(fluid.mmx.data),
+        _as_torch_transport_field(fluid.mpy.data),
+        _as_torch_transport_field(fluid.mmy.data),
+        _as_torch_transport_field(fluid.mpz.data),
+        _as_torch_transport_field(fluid.mmz.data),
+    ]
+    if fluid.energy is not None and not isothermal:
+        fields.append(_as_torch_transport_field(fluid.energy.data))
+
+    for field in fields:
+        div_rho = field / (rho_old + 1e-30)
+        slope = _vanleer_y_a(
+            div_rho,
+            zone_size_y,
+            scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
+        )
+        qs = _vanleer_y_b(
+            div_rho,
+            slope,
+            vy,
+            zone_size_y,
+            dt,
+            scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
+        )
+        _update_y_exact(field, qs, dens_star, vy, surf_y, cell_volume, dt)
+
+    _update_density_y_fargo3d_exact(rho, dens_star, vy, surf_y, cell_volume, dt)
+    rho.clamp_(min=1e-11)
+
+
+def _transport_x_momentum_exact(fluid: 'Fluid', grid: 'Grid', dt: float, rho, vx_adv, isothermal: bool = True, use_ppa: bool = False):
+    """Exact FARGO3D X transport on torch tensors (CPU or GPU)."""
+    rho_old = rho.clone()
+    if use_ppa:
+        dens_star = _compute_x_ppa_interface_states_gpu(rho_old, vx_adv, grid, dt)
+        update_quantity = _transport_field_x_quantity_ppa_gpu
+    else:
+        dens_star = _compute_x_vanleer_interface_states_gpu(rho_old, vx_adv, grid, dt)
+        update_quantity = _transport_field_x_quantity_vanleer_gpu
+
+    fields = [
+        _as_torch_transport_field(fluid.mpx.data),
+        _as_torch_transport_field(fluid.mmx.data),
+        _as_torch_transport_field(fluid.mpy.data),
+        _as_torch_transport_field(fluid.mmy.data),
+        _as_torch_transport_field(fluid.mpz.data),
+        _as_torch_transport_field(fluid.mmz.data),
+    ]
+    if fluid.energy is not None and not isothermal:
+        fields.append(_as_torch_transport_field(fluid.energy.data))
+
+    for field in fields:
+        update_quantity(field, rho_old, dens_star, vx_adv, grid, dt)
+
+    _update_density_x_exact_gpu(rho, dens_star, vx_adv, grid, dt)
+    rho.clamp_(min=1e-11)
+
+
+def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, isothermal: bool = True):
     """
     Transport ALL momentum fields and density in Z direction using Van Leer.
     
@@ -73,84 +236,23 @@ def transport_z_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
     # Get advection velocity (vz_temp from sources)
     vz = fluid.vz_temp.data
     rho = fluid.density.data
-    
-    if HAS_TORCH and isinstance(rho, torch.Tensor):
-        # Use cached geometry for performance
-        from .transport_optimized import _get_cached_geometry
-        device = rho.device
-        dtype = rho.dtype
-        geom = _get_cached_geometry(grid, device, dtype)
-        zone_size_z = geom['zone_size_z']
-        surf_z = geom['surf_z']
-        cell_volume = geom['cell_volume']
-        
-        # Transport each field using cached geometry
-        from .transport import (
-            _vanleer_z_a,
-            _vanleer_z_b,
-            _update_density_z_fargo3d_exact,
-            _update_z_exact,
-        )
-        
-        rho_old = rho.clone()
 
-        # Compute interface density from the pre-transport density, then use it
-        # for every non-density flux before updating density itself.
-        slope = _vanleer_z_a(
-            rho_old,
-            zone_size_z,
-            scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
-        )
-        dens_star = _vanleer_z_b(
-            rho_old,
-            slope,
-            vz,
-            zone_size_z,
-            dt,
-            scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
-        )
-        
-        # Transport ALL momentum fields
-        # Match FARGO3D transport.c ordering exactly:
-        # Mpx, Mmx, Mpy, Mmy, Mpz, Mmz
-        for field in [
-            fluid.mpx.data,
-            fluid.mmx.data,
-            fluid.mpy.data,
-            fluid.mmy.data,
-            fluid.mpz.data,
-            fluid.mmz.data,
-        ]:
-            div_rho = field / (rho_old + 1e-30)
-            slope = _vanleer_z_a(
-                div_rho,
-                zone_size_z,
-                scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
-            )
-            qs = _vanleer_z_b(
-                div_rho,
-                slope,
-                vz,
-                zone_size_z,
-                dt,
-                scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
-            )
-            _update_z_exact(field, qs, dens_star, vz, surf_z, cell_volume, dt)
-
-        _update_density_z_fargo3d_exact(rho, dens_star, vz, surf_z, cell_volume, dt)
-        rho.clamp_(min=1e-11)
-        
+    if HAS_TORCH:
+        rho_t = _as_torch_transport_field(rho)
+        vz_t = _as_torch_transport_field(vz)
+        _transport_z_momentum_exact(fluid, grid, dt, rho_t, vz_t, isothermal=isothermal)
     else:
-        # CPU: use simple upwind
+        # Legacy fallback when torch is unavailable.
         _transport_field_z_cpu(fluid.density.data, vz, grid, dt)
         fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        
-        _transport_field_z_cpu(fluid.mmx.data, vz, grid, dt)
         _transport_field_z_cpu(fluid.mpx.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mmy.data, vz, grid, dt)
+        _transport_field_z_cpu(fluid.mmx.data, vz, grid, dt)
         _transport_field_z_cpu(fluid.mpy.data, vz, grid, dt)
-        _transport_field_z_cpu(fluid.mmz.data, vz, grid, dt)
+        _transport_field_z_cpu(fluid.mmy.data, vz, grid, dt)
         _transport_field_z_cpu(fluid.mpz.data, vz, grid, dt)
+        _transport_field_z_cpu(fluid.mmz.data, vz, grid, dt)
+        if fluid.energy is not None and not isothermal:
+            _transport_field_z_cpu(fluid.energy.data, vz, grid, dt)
 
 
 def _transport_field_z_gpu(field, vz, grid, dt):
@@ -216,7 +318,7 @@ def _transport_field_z_cpu(field, vz, grid, dt):
     field[:] = field_new
 
 
-def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
+def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, isothermal: bool = True):
     """
     Transport ALL momentum fields and density in Y direction using Van Leer.
     
@@ -230,84 +332,23 @@ def transport_y_momentum(fluid: 'Fluid', grid: 'Grid', dt: float):
     # Get advection velocity (vy_temp from sources)
     vy = fluid.vy_temp.data
     rho = fluid.density.data
-    
-    if HAS_TORCH and isinstance(rho, torch.Tensor):
-        # Use cached geometry for performance
-        from .transport_optimized import _get_cached_geometry
-        device = rho.device
-        dtype = rho.dtype
-        geom = _get_cached_geometry(grid, device, dtype)
-        zone_size_y = geom['zone_size_y']
-        surf_y = geom['surf_y']
-        cell_volume = geom['cell_volume']
-        
-        # Transport each field using cached geometry
-        from .transport import (
-            _vanleer_y_a,
-            _vanleer_y_b,
-            _update_density_y_fargo3d_exact,
-            _update_y_exact,
-        )
-        
-        rho_old = rho.clone()
 
-        # Compute interface density from the pre-transport density, then use it
-        # for every non-density flux before updating density itself.
-        slope = _vanleer_y_a(
-            rho_old,
-            zone_size_y,
-            scratch=_get_transport_scratch(fluid, "_slope_scratch", rho_old),
-        )
-        dens_star = _vanleer_y_b(
-            rho_old,
-            slope,
-            vy,
-            zone_size_y,
-            dt,
-            scratch=_get_transport_scratch(fluid, "_dens_star_scratch", rho_old),
-        )
-        
-        # Transport ALL momentum fields
-        # Match FARGO3D transport.c ordering exactly:
-        # Mpx, Mmx, Mpy, Mmy, Mpz, Mmz
-        for field in [
-            fluid.mpx.data,
-            fluid.mmx.data,
-            fluid.mpy.data,
-            fluid.mmy.data,
-            fluid.mpz.data,
-            fluid.mmz.data,
-        ]:
-            div_rho = field / (rho_old + 1e-30)
-            slope = _vanleer_y_a(
-                div_rho,
-                zone_size_y,
-                scratch=_get_transport_scratch(fluid, "_slope_scratch", div_rho),
-            )
-            qs = _vanleer_y_b(
-                div_rho,
-                slope,
-                vy,
-                zone_size_y,
-                dt,
-                scratch=_get_transport_scratch(fluid, "_qs_scratch", div_rho),
-            )
-            _update_y_exact(field, qs, dens_star, vy, surf_y, cell_volume, dt)
-
-        _update_density_y_fargo3d_exact(rho, dens_star, vy, surf_y, cell_volume, dt)
-        rho.clamp_(min=1e-11)
-        
+    if HAS_TORCH:
+        rho_t = _as_torch_transport_field(rho)
+        vy_t = _as_torch_transport_field(vy)
+        _transport_y_momentum_exact(fluid, grid, dt, rho_t, vy_t, isothermal=isothermal)
     else:
-        # CPU
+        # Legacy fallback when torch is unavailable.
         _transport_field_y_cpu(fluid.density.data, vy, grid, dt)
         fluid.density.data = np.maximum(fluid.density.data, 1e-11)
-        
-        _transport_field_y_cpu(fluid.mmx.data, vy, grid, dt)
         _transport_field_y_cpu(fluid.mpx.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mmy.data, vy, grid, dt)
+        _transport_field_y_cpu(fluid.mmx.data, vy, grid, dt)
         _transport_field_y_cpu(fluid.mpy.data, vy, grid, dt)
-        _transport_field_y_cpu(fluid.mmz.data, vy, grid, dt)
+        _transport_field_y_cpu(fluid.mmy.data, vy, grid, dt)
         _transport_field_y_cpu(fluid.mpz.data, vy, grid, dt)
+        _transport_field_y_cpu(fluid.mmz.data, vy, grid, dt)
+        if fluid.energy is not None and not isothermal:
+            _transport_field_y_cpu(fluid.energy.data, vy, grid, dt)
 
 
 def _transport_field_y_gpu(field, vy, grid, dt):
@@ -388,28 +429,13 @@ def transport_x_momentum(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=None, i
         vx_adv = fluid.vx_temp.data
     
     rho = fluid.density.data
-    
-    nx, ny, nz = rho.shape
-    device = rho.device if HAS_TORCH and isinstance(rho, torch.Tensor) else None
-    
-    if HAS_TORCH and isinstance(rho, torch.Tensor):
-        rho_old = rho.clone()
-        dens_star = _compute_x_vanleer_interface_states_gpu(rho_old, vx_adv, grid, dt)
 
-        _transport_field_x_quantity_vanleer_gpu(fluid.mpx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_vanleer_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_x_quantity_vanleer_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
-
-        _update_density_x_exact_gpu(rho, dens_star, vx_adv, grid, dt)
-        rho.clamp_(min=1e-11)
-
+    if HAS_TORCH:
+        rho_t = _as_torch_transport_field(rho)
+        vx_t = _as_torch_transport_field(vx_adv)
+        _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=False)
     else:
-        # CPU
+        # Legacy fallback when torch is unavailable.
         dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / grid.nx
         _transport_field_x_cpu(fluid.density.data, vx_adv, dx, dt)
         fluid.density.data = np.maximum(fluid.density.data, 1e-11)
@@ -565,23 +591,22 @@ def transport_x_momentum_ppa(fluid: 'Fluid', grid: 'Grid', dt: float, vx_adv=Non
 
     rho = fluid.density.data
 
-    if HAS_TORCH and isinstance(rho, torch.Tensor):
-        rho_old = rho.clone()
-        dens_star = _compute_x_ppa_interface_states_gpu(rho_old, vx_adv, grid, dt)
-
-        _transport_field_x_quantity_ppa_gpu(fluid.mpx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mmx.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mpy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mmy.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mpz.data, rho_old, dens_star, vx_adv, grid, dt)
-        _transport_field_x_quantity_ppa_gpu(fluid.mmz.data, rho_old, dens_star, vx_adv, grid, dt)
-        if fluid.energy is not None and not isothermal:
-            _transport_field_x_quantity_ppa_gpu(fluid.energy.data, rho_old, dens_star, vx_adv, grid, dt)
-
-        _update_density_x_exact_gpu(rho, dens_star, vx_adv, grid, dt)
-        rho.clamp_(min=1e-11)
+    if HAS_TORCH:
+        rho_t = _as_torch_transport_field(rho)
+        vx_t = _as_torch_transport_field(vx_adv)
+        _transport_x_momentum_exact(fluid, grid, dt, rho_t, vx_t, isothermal=isothermal, use_ppa=True)
     else:
-        transport_x_momentum(fluid, grid, dt, vx_adv=vx_adv, isothermal=isothermal)
+        dx = grid.dx[0] if hasattr(grid, 'dx') else 2 * np.pi / grid.nx
+        _transport_field_x_cpu(fluid.density.data, vx_adv, dx, dt)
+        fluid.density.data = np.maximum(fluid.density.data, 1e-11)
+        _transport_field_x_cpu(fluid.mpx.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmx.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mpy.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmy.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mpz.data, vx_adv, dx, dt)
+        _transport_field_x_cpu(fluid.mmz.data, vx_adv, dx, dt)
+        if fluid.energy is not None and not isothermal:
+            _transport_field_x_cpu(fluid.energy.data, vx_adv, dx, dt)
 
 
 def _transport_field_x_cpu(field, vx, dx, dt):
@@ -642,11 +667,11 @@ class Transport:
         
         # Step 2: Z transport (if NZ > 1)
         if self.grid.nz > 1:
-            transport_z_momentum(fluid, self.grid, dt)
+            transport_z_momentum(fluid, self.grid, dt, isothermal=isothermal)
         
         # Step 3: Y transport (if NY > 1)
         if self.grid.ny > 1:
-            transport_y_momentum(fluid, self.grid, dt)
+            transport_y_momentum(fluid, self.grid, dt, isothermal=isothermal)
     
     def transport_x_only(self, fluid: 'Fluid', dt: float, isothermal: bool = True):
         """
