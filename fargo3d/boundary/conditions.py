@@ -135,6 +135,7 @@ def load_boundary_config(params: dict, bound_file: Optional[str] = None) -> dict
             'Vx': 'VX',
             'Vy': 'VY',
             'Vz': 'VZ',
+            'Energy': 'ENERGY',
         }
         
         # Map boundary names to parameter keys
