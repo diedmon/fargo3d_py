@@ -105,7 +105,7 @@ def get_p3diso_config() -> Dict[str, Any]:
             {
                 'name': 'Jupiter',
                 'distance': 1.0,       # Orbital distance (semi-major axis)
-                'mass': 1e-3,          # SuperEarth mass (matching p3diso.par's planets/SuperEarth.cfg)
+                'mass': 1e-3,          # Match p3diso.par's planets/SuperEarth.cfg
                 'accretion': 0.0,      # Accretion rate (0 = no accretion)
                 'feels_disk': False,   # Planet feels disk gravity
                 'feels_others': False, # Planet feels other planets
@@ -114,6 +114,7 @@ def get_p3diso_config() -> Dict[str, Any]:
             },
         ],
         'THICKNESSSMOOTHING': 0.1,              # Smoothing parameter in disk thickness
+        'MASSTAPER': 6.283185307179586,         # Ramp the planet over 1 orbit for adiabatic stability
         
         # Numerical method parameters
         'DISK': True,
@@ -129,6 +130,8 @@ def get_p3diso_config() -> Dict[str, Any]:
         'DAMPINGZONE': 1.15,
         'TAUDAMP': 0.3,
         'KILLINGBCCOLATITUDE': -0.2,
+        'FLOOR': True,
+        'DENSITYFLOOR': 1.0e-9,                # Keep adiabatic low-density pockets from stalling the CFL loop
         
         # Mesh parameters (Spherical coordinates)
         # X = Azimuth (phi), Y = Radius (r), Z = Colatitude (theta)

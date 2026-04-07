@@ -1265,16 +1265,13 @@ def substep3(fluid: 'Fluid', grid: 'Grid', dt: float, gamma: float):
     if fluid.energy is None:
         return
     
-    # Get fields
-    density = fluid.density.data
-    vx = fluid.vx.data
-    vy = fluid.vy.data
-    vz = fluid.vz.data
+    # FARGO3D substep3.c uses the temporary velocities produced by SubStep1/2,
+    # not the main primitive velocities.
+    vx = fluid.vx_temp.data
+    vy = fluid.vy_temp.data
+    vz = fluid.vz_temp.data
     energy = fluid.energy.data
-    
-    # Ensure all inputs are torch tensors
-    if not torch.is_tensor(density):
-        density = torch.tensor(density, dtype=torch.float64)
+
     if not torch.is_tensor(vx):
         vx = torch.tensor(vx, dtype=torch.float64)
     if not torch.is_tensor(vy):
@@ -1284,40 +1281,91 @@ def substep3(fluid: 'Fluid', grid: 'Grid', dt: float, gamma: float):
     if not torch.is_tensor(energy):
         energy = torch.tensor(energy, dtype=torch.float64)
     
-    device = density.device
-    dtype = density.dtype
+    if torch.is_tensor(energy):
+        device = energy.device
+        dtype = energy.dtype
 
-    # Get ghost cell counts
-    nghx = grid.nghx if hasattr(grid, 'nghx') else 0
-    nghy = grid.nghy if hasattr(grid, 'nghy') else 0
-    nghz = grid.nghz if hasattr(grid, 'nghz') else 0
+        from .transport_optimized import _get_cached_geometry
 
-    # Get cell sizes for active cells only
-    dx_active = grid.dx[nghx:nghx + grid.nx] if len(grid.dx) > grid.nx else grid.dx
-    dy_active = grid.dy[nghy:nghy + grid.ny] if len(grid.dy) > grid.ny else grid.dy
-    dz_active = grid.dz[nghz:nghz + grid.nz] if len(grid.dz) > grid.nz else grid.dz
+        geom = _get_cached_geometry(grid, device, dtype)
+        surf_x = geom['surf_x']
+        surf_y = geom['surf_y']
+        surf_z = geom['surf_z']
+        vol = geom['cell_volume']
 
-    dx = torch.tensor(dx_active, device=device, dtype=dtype).view(-1, 1, 1)
-    dy = torch.tensor(dy_active, device=device, dtype=dtype).view(1, -1, 1)
-    dz = torch.tensor(dz_active, device=device, dtype=dtype).view(1, 1, -1)
+        nx_tot, ny_tot, nz_tot = energy.shape
+        size_x = nx_tot - 1 if getattr(grid, 'nghx', 0) > 0 else nx_tot
+        size_y = ny_tot - 1
+        size_z = nz_tot - 1
 
-    # Compute divergence of velocity: div(v) = dvx/dx + dvy/dy + dvz/dz
-    # Using central differences
-    dvx_dx = (torch.roll(vx, -1, dims=0) - torch.roll(vx, 1, dims=0)) / (2.0 * dx)
-    dvy_dy = (torch.roll(vy, -1, dims=1) - torch.roll(vy, 1, dims=1)) / (2.0 * dy)
-    dvz_dz = (torch.roll(vz, -1, dims=2) - torch.roll(vz, 1, dims=2)) / (2.0 * dz)
-    
-    div_v = dvx_dx + dvy_dy + dvz_dz
-    
-    # Compute pressure from energy: P = (gamma - 1) * E
-    pressure = (gamma - 1.0) * energy
-    
-    # Energy update: dE/dt = -P * div(v)
-    # E_new = E - dt * P * div(v)
-    energy -= dt * pressure * div_v
-    
-    # Ensure energy stays positive
-    energy.clamp_(min=1e-30)
+        e_view = energy[:size_x, :size_y, :size_z]
+        vx_view = vx[:size_x, :size_y, :size_z]
+        vy_view = vy[:size_x, :size_y, :size_z]
+        vz_view = vz[:size_x, :size_y, :size_z]
+
+        if getattr(grid, 'nghx', 0) > 0:
+            vx_xp = vx[1:size_x + 1, :size_y, :size_z]
+        else:
+            vx_xp = torch.roll(vx, -1, dims=0)[:size_x, :size_y, :size_z]
+
+        vy_yp = vy[:size_x, 1:size_y + 1, :size_z]
+        vz_zp = vz[:size_x, :size_y, 1:size_z + 1]
+
+        surf_x_view = surf_x[:size_x, :size_y, :size_z]
+        surf_y_view = surf_y[:size_x, :size_y, :size_z]
+        surf_y_yp = surf_y[:size_x, 1:size_y + 1, :size_z]
+        surf_z_view = surf_z[:size_x, :size_y, :size_z]
+        surf_z_zp = surf_z[:size_x, :size_y, 1:size_z + 1]
+        inv_vol = 1.0 / (vol[:size_x, :size_y, :size_z] + 1e-30)
+
+        div_v = (vx_xp - vx_view) * surf_x_view
+        div_v += vy_yp * surf_y_yp - vy_view * surf_y_view
+        div_v += vz_zp * surf_z_zp - vz_view * surf_z_view
+
+        term = 0.5 * dt * (gamma - 1.0) * div_v * inv_vol
+        e_view *= (1.0 - term) / (1.0 + term + 1e-30)
+        e_view.clamp_(min=1e-30)
+    else:
+        vol = np.asarray(grid.volume, dtype=np.float64)
+        surf_x = (
+            np.asarray(grid.sxj, dtype=np.float64).reshape(1, -1, 1)
+            * np.asarray(grid.sxk, dtype=np.float64).reshape(1, 1, -1)
+        )
+        surf_x = np.broadcast_to(surf_x, energy.shape)
+        surf_y = (
+            np.asarray(grid.sxi, dtype=np.float64).reshape(-1, 1, 1)
+            * np.asarray(grid.syj, dtype=np.float64).reshape(1, -1, 1)
+            * np.asarray(grid.syk, dtype=np.float64).reshape(1, 1, -1)
+        )
+        surf_z = (
+            np.asarray(grid.sxi, dtype=np.float64).reshape(-1, 1, 1)
+            * np.asarray(grid.szj, dtype=np.float64).reshape(1, -1, 1)
+            * np.asarray(grid.szk, dtype=np.float64).reshape(1, 1, -1)
+        )
+
+        nx_tot, ny_tot, nz_tot = energy.shape
+        size_x = nx_tot - 1 if getattr(grid, 'nghx', 0) > 0 else nx_tot
+        size_y = ny_tot - 1
+        size_z = nz_tot - 1
+
+        if getattr(grid, 'nghx', 0) > 0:
+            vx_xp = vx[1:size_x + 1, :size_y, :size_z]
+        else:
+            vx_xp = np.roll(vx, -1, axis=0)[:size_x, :size_y, :size_z]
+
+        div_v = (vx_xp - vx[:size_x, :size_y, :size_z]) * surf_x[:size_x, :size_y, :size_z]
+        div_v += (
+            vy[:size_x, 1:size_y + 1, :size_z] * surf_y[:size_x, 1:size_y + 1, :size_z]
+            - vy[:size_x, :size_y, :size_z] * surf_y[:size_x, :size_y, :size_z]
+        )
+        div_v += (
+            vz[:size_x, :size_y, 1:size_z + 1] * surf_z[:size_x, :size_y, 1:size_z + 1]
+            - vz[:size_x, :size_y, :size_z] * surf_z[:size_x, :size_y, :size_z]
+        )
+
+        term = 0.5 * dt * (gamma - 1.0) * div_v / (vol[:size_x, :size_y, :size_z] + 1e-30)
+        energy[:size_x, :size_y, :size_z] *= (1.0 - term) / (1.0 + term + 1e-30)
+        np.maximum(energy[:size_x, :size_y, :size_z], 1e-30, out=energy[:size_x, :size_y, :size_z])
 
 
 def compute_momentum_x(density, vx):
