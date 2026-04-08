@@ -19,6 +19,7 @@ This Python translation aims to provide:
 - **Multi-fluid Support**: Gas and dust dynamics
 - **MHD Module**: Magnetohydrodynamics (in progress)
 - **GPU Support**: Optional acceleration via PyTorch
+- **HDF5 Example Outputs**: Bundled `p3diso` examples write one HDF5 file per snapshot
 
 ## Installation
 
@@ -78,9 +79,8 @@ fargo3d_py/
 │   ├── fargo/          # FARGO algorithm
 │   │   ├── algorithm.py # Main FARGO implementation
 │   │   ├── vmed.py     # Azimuthal averaging
-│   │   └── shift.py    # Shift advection
 │   │
-│   ├── boundary/       # Boundary conditions (TODO)
+│   ├── boundary/       # Boundary conditions, including p3diso spherical disk ghosts
 │   ├── mhd/            # MHD module (TODO)
 │   ├── viscosity/      # Viscosity (TODO)
 │   ├── dust/           # Dust dynamics (TODO)
@@ -88,7 +88,9 @@ fargo3d_py/
 │   └── output/         # Output handling (TODO)
 │
 ├── examples/           # Example scripts
-│   └── simple_disk.py  # Simple disk simulation
+│   ├── simple_disk.py        # Simple disk simulation
+│   ├── p3diso.py            # Locally isothermal spherical disk example
+│   └── p3diso_adiabatic.py  # Adiabatic spherical disk example
 │
 ├── tests/              # Unit tests (TODO)
 │
@@ -112,13 +114,13 @@ fargo3d_py/
 | substep1_z.c | hydro/sources.py | ✅ Complete |
 | transport.c | hydro/transport.py | ✅ Complete |
 | compute_vmed.c | fargo/vmed.py | ✅ Complete |
-| advect_shift.c | fargo/shift.py | ✅ Complete |
+| advect_shift.c | fargo/algorithm.py | ✅ Complete |
 | change_frame.c | fargo/algorithm.py | ✅ Complete |
-| boundary.c | boundary/ | 🚧 In Progress |
+| boundary.c | boundary/conditions.py | ✅ Complete |
 | mhd.c | mhd/ | 🚧 In Progress |
-| viscosity.c | viscosity/ | 📋 Planned |
-| dust_diffusion.c | dust/ | 📋 Planned |
-| planets.c | planets/ | 📋 Planned |
+| viscosity.c | viscosity/ | ✅ Complete |
+| dust_diffusion.c | dust/diffusion.py | 🚧 In Progress |
+| planets.c | planets/system.py | ✅ Complete |
 
 ## Performance
 
@@ -135,7 +137,48 @@ Performance comparison with original C code is planned.
 # Run the simple disk example
 cd examples
 python simple_disk.py
+
+# Run the locally isothermal p3diso example
+python p3diso.py --test
+
+# Run the adiabatic p3diso example
+python p3diso_adiabatic.py --test
 ```
+
+The `p3diso` examples mirror the spherical half-disk setup from FARGO3D and
+write HDF5 snapshots under `outputs/`.
+
+## P3DISO Notes
+
+- `examples/p3diso.py` follows the original locally isothermal setup.
+- `examples/p3diso_adiabatic.py` is an adiabatic variant that keeps the same
+  analytic disk structure and now uses equilibrium-aware energy ghost cells.
+- For no-planet equilibrium checks, use `PLANETS = []` and, for the cleanest
+  steady-state test, also disable viscosity and damping with `NU = 0.0`,
+  `STOCKHOLM = False`, and `DAMPINGZONE = 0`.
+
+Example no-planet adiabatic test configuration:
+
+```python
+from examples.p3diso_adiabatic import get_p3diso_test_config, p3diso_quick_test
+
+config = get_p3diso_test_config()
+config["PLANETS"] = []
+config["NU"] = 0.0
+config["STOCKHOLM"] = False
+config["DAMPINGZONE"] = 0
+config["OUTPUTDIR"] = "outputs/p3diso_ad_noplanet"
+
+p3diso_quick_test(output_dir=config["OUTPUTDIR"], adiabatic=True, config=config)
+```
+
+Recent adiabatic fixes:
+
+- The hydro source step now follows the adiabatic EOS path when
+  `ADIABATIC = True` and `ISOTHERMAL` is not explicitly set.
+- The adiabatic `p3diso` boundaries rebuild ghost-cell energy from the analytic
+  disk profile instead of using symmetric energy ghosts, which keeps the
+  unforced disk much closer to steady state when the planet is absent.
 
 ## Testing
 
