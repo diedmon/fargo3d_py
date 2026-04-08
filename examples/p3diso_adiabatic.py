@@ -66,10 +66,10 @@ P3DISO_BOUNDARY_SPEC = {
         "Zmax": "ANTISYMMETRIC",
     },
     "Energy": {
-        "Ymin": "SYMMETRIC",
-        "Ymax": "SYMMETRIC",
-        "Zmin": "SYMMETRIC",
-        "Zmax": "SYMMETRIC",
+        "Ymin": "KEPLERIAN3DSPHENERGYRAD",
+        "Ymax": "KEPLERIAN3DSPHENERGYRAD",
+        "Zmin": "KEPLERIAN3DSPHENERGYCOL",
+        "Zmax": "KEPLERIAN3DSPHENERGYCOL",
     },
 }
 
@@ -96,6 +96,7 @@ def get_p3diso_config() -> Dict[str, Any]:
         'SUBSTEP2': True,                       # Artificial viscosity (von Neumann-Richtmyer)
                                                 # Set False to match FARGO3D compiled without -DVISCOSITY
         'ADIABATIC': True,                     # Use adiabatic equation of state
+        'ISOTHERMAL': False,                   # Keep source terms on the adiabatic EOS path
         'GAMMA': 1.6666666667,                  # Adiabatic index (5/3 for monatomic gas)
         
         # Planet parameters - List of planet configurations

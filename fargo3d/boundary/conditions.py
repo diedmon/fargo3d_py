@@ -37,6 +37,8 @@ class BoundaryType(Enum):
     KEPLERIAN3DSPHDENSCOL = "keplerian3dsphdenscol"  # Colatitude density boundary
     KEPLERIAN3DSPHVAZIMRAD = "keplerian3dsphvazimrad"  # Radial azimuthal velocity boundary
     KEPLERIAN3DSPHVAZIMCOL = "keplerian3dsphvazimcol"  # Colatitude azimuthal velocity boundary
+    KEPLERIAN3DSPHENERGYRAD = "keplerian3dsphenergyrad"  # Radial adiabatic energy boundary
+    KEPLERIAN3DSPHENERGYCOL = "keplerian3dsphenergycol"  # Colatitude adiabatic energy boundary
     SYMMETRIC = "symmetric"
     ANTISYMMETRIC = "antisymmetric"
 
@@ -393,33 +395,41 @@ def apply_boundary_conditions(fluid, grid: 'Grid', params, physical_time: float 
     # the setup .bound file, no boundary kernel is generated for it, so the
     # field is left untouched here.
     if fluid.energy is not None and explicit_energy_bc:
-        if energy_inner_bc == 'open':
-            apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
-        elif energy_inner_bc == 'symmetric':
-            apply_symmetric_y(fluid.energy.data, grid, inner=True, nghost=nghy)
-        elif energy_inner_bc == 'reflecting':
-            apply_reflecting_y(fluid.energy.data, grid, inner=True, nghost=nghy)
-
-        if energy_outer_bc == 'open':
-            apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
-        elif energy_outer_bc == 'symmetric':
-            apply_symmetric_y(fluid.energy.data, grid, inner=False, nghost=nghy)
-        elif energy_outer_bc == 'reflecting':
-            apply_reflecting_y(fluid.energy.data, grid, inner=False, nghost=nghy)
-
-        if energy_zmin_bc == 'symmetric':
+        if energy_zmin_bc == 'keplerian3dsphenergycol':
+            apply_keplerian_3d_sph_energy_col(fluid.energy.data, fluid.density.data, grid, params, lower=True, nghost=nghz)
+        elif energy_zmin_bc == 'symmetric':
             apply_symmetric_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         elif energy_zmin_bc == 'reflecting':
             apply_reflecting_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=True, nghost=nghz)
         
-        if energy_zmax_bc == 'symmetric':
+        if energy_zmax_bc == 'keplerian3dsphenergycol':
+            apply_keplerian_3d_sph_energy_col(fluid.energy.data, fluid.density.data, grid, params, lower=False, nghost=nghz)
+        elif energy_zmax_bc == 'symmetric':
             apply_symmetric_z(fluid.energy.data, grid, lower=False, nghost=nghz)
         elif energy_zmax_bc == 'reflecting':
             apply_reflecting_z(fluid.energy.data, grid, lower=False, nghost=nghz)
         else:
             apply_open_z(fluid.energy.data, grid, lower=False, nghost=nghz)
+
+        if energy_inner_bc == 'keplerian3dsphenergyrad':
+            apply_keplerian_3d_sph_energy_rad(fluid.energy.data, fluid.density.data, grid, params, inner=True, nghost=nghy)
+        elif energy_inner_bc == 'open':
+            apply_open_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+        elif energy_inner_bc == 'symmetric':
+            apply_symmetric_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+        elif energy_inner_bc == 'reflecting':
+            apply_reflecting_y(fluid.energy.data, grid, inner=True, nghost=nghy)
+
+        if energy_outer_bc == 'keplerian3dsphenergyrad':
+            apply_keplerian_3d_sph_energy_rad(fluid.energy.data, fluid.density.data, grid, params, inner=False, nghost=nghy)
+        elif energy_outer_bc == 'open':
+            apply_open_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+        elif energy_outer_bc == 'symmetric':
+            apply_symmetric_y(fluid.energy.data, grid, inner=False, nghost=nghy)
+        elif energy_outer_bc == 'reflecting':
+            apply_reflecting_y(fluid.energy.data, grid, inner=False, nghost=nghy)
 
 
 class BoundaryConditions:
@@ -846,6 +856,108 @@ def apply_keplerian_3d_sph_dens_col(
                             
                             ds = density[i, j, kact]
                             density[i, j, k] = ds * (sin_ratio ** exp)
+
+
+def _p3diso_adiabatic_energy_from_density(density, radius, params):
+    """Return p3diso internal energy density, keeping P = rho * cs^2."""
+    aspect_ratio = params.get('ASPECTRATIO', 0.05)
+    flaring_index = params.get('FLARINGINDEX', 0.5)
+    r0 = params.get('R0', 1.0)
+    if r0 == 'N/A' or r0 is None:
+        r0 = 1.0
+    gamma = params.get('GAMMA', 1.4)
+    g = params.get('G', 1.0)
+    mstar = params.get('MSTAR', 1.0)
+
+    cs2 = (
+        aspect_ratio * aspect_ratio
+        * (radius / r0) ** (2.0 * flaring_index)
+        * g * mstar
+        / radius
+    )
+    return density * cs2 / (gamma - 1.0)
+
+
+def apply_keplerian_3d_sph_energy_rad(
+    energy: np.ndarray,
+    density: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    inner: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply an equilibrium adiabatic p3diso energy boundary in radius.
+
+    The original p3diso setup is locally isothermal, but the adiabatic Python
+    variant stores internal energy density. Keep the ghost pressure consistent
+    with the analytic disk by setting e = rho * cs^2 / (gamma - 1).
+    """
+    nx, ny, nz = energy.shape
+    nghy = getattr(grid, 'nghy', nghost)
+    grid_ny = getattr(grid, 'ny', ny - 2 * nghy)
+    j_start = 0 if inner else nghy + grid_ny
+    j_stop = nghy if inner else ny
+    if j_start >= j_stop:
+        return
+
+    if HAS_TORCH and isinstance(energy, torch.Tensor):
+        device = energy.device
+        dtype = energy.dtype
+        ymed = torch.as_tensor(grid.ymed, device=device, dtype=dtype)
+        radius = ymed[j_start:j_stop].view(1, -1, 1)
+        energy[:, j_start:j_stop, :] = _p3diso_adiabatic_energy_from_density(
+            density[:, j_start:j_stop, :],
+            radius,
+            params,
+        )
+    else:
+        radius = np.asarray(grid.ymed, dtype=np.float64)[j_start:j_stop].reshape(1, -1, 1)
+        energy[:, j_start:j_stop, :] = _p3diso_adiabatic_energy_from_density(
+            density[:, j_start:j_stop, :],
+            radius,
+            params,
+        )
+
+
+def apply_keplerian_3d_sph_energy_col(
+    energy: np.ndarray,
+    density: np.ndarray,
+    grid: 'Grid',
+    params: dict,
+    lower: bool = True,
+    nghost: int = 3,
+):
+    """
+    Apply an equilibrium adiabatic p3diso energy boundary in colatitude.
+
+    For this locally isothermal temperature law, cs^2 depends on radius but not
+    colatitude, so the energy ghost follows the already-filled density ghost.
+    """
+    nx, ny, nz = energy.shape
+    nghz = getattr(grid, 'nghz', nghost)
+    grid_nz = getattr(grid, 'nz', nz - 2 * nghz)
+    k_start = 0 if lower else nghz + grid_nz
+    k_stop = nghz if lower else nz
+    if k_start >= k_stop:
+        return
+
+    if HAS_TORCH and isinstance(energy, torch.Tensor):
+        device = energy.device
+        dtype = energy.dtype
+        ymed = torch.as_tensor(grid.ymed, device=device, dtype=dtype).view(1, -1, 1)
+        energy[:, :, k_start:k_stop] = _p3diso_adiabatic_energy_from_density(
+            density[:, :, k_start:k_stop],
+            ymed,
+            params,
+        )
+    else:
+        radius = np.asarray(grid.ymed, dtype=np.float64).reshape(1, -1, 1)
+        energy[:, :, k_start:k_stop] = _p3diso_adiabatic_energy_from_density(
+            density[:, :, k_start:k_stop],
+            radius,
+            params,
+        )
 
 
 def apply_keplerian_3d_sph_vazim_rad(

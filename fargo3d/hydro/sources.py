@@ -96,7 +96,12 @@ class Sources:
         # Get parameters
         self.omega_frame = params.get('OMEGAFRAME', 0.0)
         self.gamma = params.get('GAMMA', 1.4)
-        self.isothermal = params.get('ISOTHERMAL', True)
+        isothermal = params.get('ISOTHERMAL', None)
+        if isothermal is None:
+            isothermal = not params.get('ADIABATIC', False)
+        elif isinstance(isothermal, str):
+            isothermal = isothermal.lower() in ('yes', 'true', '1', 'y')
+        self.isothermal = bool(isothermal)
         self.G = params.get('G', 1.0)
         self.MSTAR = params.get('MSTAR', 1.0)
     
