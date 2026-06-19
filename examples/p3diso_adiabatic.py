@@ -148,8 +148,8 @@ def get_p3diso_config() -> Dict[str, Any]:
         'XMAX': 3.141592653589793,              # Azimuthal maximum (pi)
         
         # Output control parameters
-        'NTOT': 201,                          # Total number of time steps
-        'NINTERM': 10,                          # Time steps between outputs
+        'NTOT': 1001,                          # Total number of time steps
+        'NINTERM': 1,                          # Time steps between outputs
         'DT': 0.314159265359,                   # Time step length (2PI = 1 orbit)
         # Use a tighter setup-local CFL to reduce the remaining phase drift in
         # the Python port's inner-step sequence relative to the FARGO3D run.
