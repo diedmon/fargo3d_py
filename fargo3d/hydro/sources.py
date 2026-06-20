@@ -609,6 +609,8 @@ def substep1_y(
         # Gravity/potential (FARGO3D lines 242-244)
         # CRITICAL: Use one-sided difference at inner boundary to avoid wrap-around
         if potential_a is not None:
+            if not torch.is_tensor(potential_a):
+                potential_a = torch.tensor(potential_a, device=device, dtype=dtype)
             # Create shifted array with boundary handling
             pot_left = torch.zeros_like(potential_a)
             pot_left[:, 1:, :] = potential_a[:, :-1, :]  # j-1 for j>0
@@ -703,12 +705,14 @@ def substep1_y(
             vy_temp_a -= dt * dp_dy / rho_avg
 
         if potential_a is not None:
+            if not torch.is_tensor(potential_a):
+                potential_a = torch.tensor(potential_a, device=device, dtype=dtype)
             # CRITICAL: Use one-sided difference at boundaries to avoid wrap-around
             pot_left = torch.zeros_like(potential_a)
             pot_left[:, 1:, :] = potential_a[:, :-1, :]  # j-1 for j>0
             pot_left[:, 0, :] = potential_a[:, 0, :]    # At j=0, use same value (no gradient at boundary)
             vy_temp_a -= dt * (potential_a - pot_left) / dy_3d
-    
+
     # Copy active results back to full field if needed
     if has_ghost:
         _put_back_active_cells(vy_temp, vy_temp_a, grid, slices)
@@ -883,6 +887,8 @@ def substep1_z(
 
         # Gravity/potential
         if potential_a is not None:
+            if not torch.is_tensor(potential_a):
+                potential_a = torch.tensor(potential_a, device=device, dtype=dtype)
             pot_left = torch.zeros_like(potential_a)
             pot_left[:, :, 1:] = potential_a[:, :, :-1]
             pot_left[:, :, 0] = potential_a[:, :, 0]
@@ -909,6 +915,8 @@ def substep1_z(
 
         # Gravity/potential (FARGO3D lines 129-131)
         if potential_a is not None:
+            if not torch.is_tensor(potential_a):
+                potential_a = torch.tensor(potential_a, device=device, dtype=dtype)
             pot_left = torch.zeros_like(potential_a)
             pot_left[:, :, 1:] = potential_a[:, :, :-1]
             pot_left[:, :, 0] = potential_a[:, :, 0]

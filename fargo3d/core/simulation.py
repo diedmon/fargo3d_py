@@ -531,6 +531,14 @@ class Simulation:
                 # Transport step
                 self.transport(step_dt)
 
+                # Stockholm damping: FARGO3D applies this inside the substep
+                # loop (after every transport call), not once per outer step.
+                # Without per-substep damping the inner boundary cells blow up
+                # exponentially (~8% per substep) because ghost-cell flux is
+                # not damped between transport calls.
+                if self.params.get('STOCKHOLM', False) or self.params.get('DAMPINGZONE', 0) > 0:
+                    self._apply_stockholm_damping(step_dt)
+
                 # Match FARGO3D main.c: Floor() only runs when compiled with
                 # -DFLOOR, so density should not be clamped unconditionally.
                 if self.params.get("FLOOR", False):
@@ -540,6 +548,20 @@ class Simulation:
                             fluid.density.data.clamp_(min=density_floor)
                         else:
                             fluid.density.data = np.maximum(fluid.density.data, density_floor)
+                        # For adiabatic runs, also floor the energy so pressure stays
+                        # positive when density hits its floor.  The floor is set so
+                        # the specific internal energy never drops below the initial
+                        # value at the inner boundary (cs² / (γ-1)).
+                        if fluid.energy is not None and self.params.get("ADIABATIC", False):
+                            gamma = self.params.get("GAMMA", 1.4)
+                            h_p   = self.params.get("ASPECTRATIO", 0.1)
+                            r_min = self.params.get("YMIN", 0.05)
+                            cs2_inner = h_p * h_p / r_min   # GM=1, q=0 (flat h)
+                            e_floor = density_floor * cs2_inner / (gamma - 1.0)
+                            if HAS_TORCH and isinstance(fluid.energy.data, torch.Tensor):
+                                fluid.energy.data.clamp_(min=e_floor)
+                            else:
+                                fluid.energy.data = np.maximum(fluid.energy.data, e_floor)
 
                 # Note: FARGO3D does NOT clamp velocities. Velocity fields are
                 # left unbounded — only density is floored at 1e-11. If NaN
@@ -562,12 +584,6 @@ class Simulation:
             # Progress output every 10 steps
             if i % 10 == 0:
                 print(f"  Step {i}/{ntot}, t={self.time_info.physical_time:.4f}")
-                
-                # Safety: limit inner iterations to prevent infinite loops
-                inner_iterations += 1
-                if inner_iterations > 10000:
-                    print(f"WARNING: CFL loop exceeded 10000 iterations, forcing advance")
-                    break
 
             self._post_outer_step(i, ninterm)
             

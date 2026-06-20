@@ -221,6 +221,7 @@ class StockholmDamping:
         vx = fluid.vx.data
         vy = fluid.vy.data
         vz = fluid.vz.data
+        energy = fluid.energy.data if fluid.energy is not None else None
         # Field shape (includes ghosts on both sides)
         nx, ny, nz = rho.shape
 
@@ -267,6 +268,8 @@ class StockholmDamping:
                         vx0_target = self.vx0[j, k] - (self.omega_frame - self.omega_frame0) * radius
                         vx[i, j, k] = (vx[i, j, k] * taud + vx0_target * dt) / (taud + dt)
                         vy[i, j, k] = (vy[i, j, k] * taud + self.vy0[j, k] * dt) / (taud + dt)
+                        if energy is not None and self.energy0 is not None:
+                            energy[i, j, k] = (energy[i, j, k] * taud + self.energy0[j, k] * dt) / (taud + dt)
 
                     if rampi > 0:
                         taud = tau / rampi
@@ -278,6 +281,7 @@ class StockholmDamping:
         vx = fluid.vx.data
         vy = fluid.vy.data
         vz = fluid.vz.data
+        energy = fluid.energy.data if fluid.energy is not None else None
         device = rho.device
         dtype = rho.dtype
 
@@ -351,6 +355,9 @@ class StockholmDamping:
         vx.copy_(torch.where(mask, (vx * taud + vx0_corrected * dt) / (taud + dt), vx))
         vy.copy_(torch.where(mask, (vy * taud + vy0_3d * dt) / (taud + dt), vy))
         vz.copy_(torch.where(maski, (vz * taudi + vz0_3d * dt) / (taudi + dt), vz))
+        if energy is not None and self.energy0 is not None:
+            e0_3d = self.energy0.view(1, ny, nz).expand(nx, -1, -1)
+            energy.copy_(torch.where(mask, (energy * taud + e0_3d * dt) / (taud + dt), energy))
 
     def save_reference_state(self, output_dir: str):
         """

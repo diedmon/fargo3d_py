@@ -548,7 +548,7 @@ def _compute_nshift_and_residual_gpu(vx_med, dt: float, grid, nx: int, ny_active
         zone_size_x_yz = r * torch.sin(theta)
     elif grid.coordsys.name == "CYLINDRICAL":
         r = torch.tensor(ymed_work, device=device, dtype=dtype).view(-1, 1)
-        zone_size_x_yz = r
+        zone_size_x_yz = r.expand(ny_work, nz_work)
     else:
         zone_size_x_yz = torch.ones((ny_work, nz_work), device=device, dtype=dtype)
 
@@ -605,7 +605,7 @@ def _compute_nshift_and_residual_cpu(vx_med, dt: float, grid, nx: int, ny_active
         zone_size_x_yz = r * np.sin(theta)
     elif grid.coordsys.name == "CYLINDRICAL":
         r = np.asarray(ymed_work).reshape(-1, 1)
-        zone_size_x_yz = r
+        zone_size_x_yz = np.broadcast_to(r, (ny_work, nz_work)).copy()
     else:
         zone_size_x_yz = np.ones((ny_work, nz_work), dtype=dtype)
 
